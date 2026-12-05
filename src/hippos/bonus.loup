@@ -1,0 +1,172 @@
+@mode(host.native)
+
+# bonus — what the portal games share. When Hattie leaves the maze through a side tunnel she lands in one of five
+# bonus games; win it and she comes out of the far tunnel, lose it and the portal bounces her back.
+#
+# Each bonus game is a module of its own (cycle, blaster, rhino, grove, dash) with the same four entry points, for a
+# game called `xx` with state class `XxGame`:
+#     pub safe func xxStart(edits m: XxGame, seed: int, level: int): void   -- a fresh round (level 1, 2, ... harder)
+#     pub safe func xxTick(edits m: XxGame, reads p: Pad): int              -- one 60 Hz tick: BONUS_RUN/WON/LOST
+#     pub safe func xxDraw(edits m: XxGame, edits s: Screen): void          -- the whole 224 x 256 screen
+#     pub func xxScore(reads m: XxGame): int                                -- points earned so far this round
+# and sounds go through the game's `fx: Fx` field (fxPush), which the main game plays and empties each tick.
+# The main game draws its own bar over the top HUD_H rows, so a bonus game keeps that strip free of play.
+
+from hippos.arcade import (Screen, rgb, fill, put);
+
+pub const BONUS_RUN: int = 0;
+pub const BONUS_WON: int = 1;
+pub const BONUS_LOST: int = 2;
+
+pub const NBONUS: int = 5;
+pub const B_CYCLE: int = 0;
+pub const B_BLASTER: int = 1;
+pub const B_RHINO: int = 2;
+pub const B_GROVE: int = 3;
+pub const B_DASH: int = 4;
+
+## The top strip the main game draws its bar over.
+pub const HUD_H: int = 12;
+
+# directions, as Pad.held indexes
+pub const P_RIGHT: int = 0;
+pub const P_LEFT: int = 1;
+pub const P_UP: int = 2;
+pub const P_DOWN: int = 3;
+
+## The keys, as the main game sees them. `held[d]` is 1 while direction d (P_RIGHT..P_DOWN; arrows or W A S D) is
+## down; `want` is the most recent direction pressed and still held, or -1; `fire` is true on the tick Space went
+## down (the main game clears it after each tick); `fireHeld` while Space is down.
+pub unique class Pad {
+    pub var held: buffer[int, 4];
+    pub var want: int = -1;
+    pub var fire: bool = false;
+    pub var fireHeld: bool = false;
+}
+
+# the bonus sound bank (made by the main game)
+pub const BX_SHOOT: int = 0;
+pub const BX_HIT: int = 1;
+pub const BX_BOOM: int = 2;
+pub const BX_JUMP: int = 3;
+pub const BX_STEP: int = 4;
+pub const BX_PICKUP: int = 5;
+pub const BX_TURN: int = 6;
+pub const BX_SPLASH: int = 7;
+pub const BX_ROLL: int = 8;
+pub const BX_GOAL: int = 9;
+pub const NBX: int = 10;
+
+## Sound requests from a bonus game: up to 8 a tick.
+pub unique class Fx {
+    pub var q: buffer[int, 8];
+    pub var n: int = 0;
+}
+
+pub safe func fxPush(edits f: Fx, id: int): void {
+    if (f.n < 8) {
+        f.q[f.n] = id;
+        f.n = f.n + 1;
+    }
+    return;
+}
+
+pub func bonusName(i: int): string {
+    if (i == B_CYCLE) { return "HOG CYCLE"; }
+    if (i == B_BLASTER) { return "MUD BLASTER"; }
+    if (i == B_RHINO) { return "RHINO RAMPAGE"; }
+    if (i == B_GROVE) { return "MANGO GROVE"; }
+    return "WATERING HOLE DASH";
+}
+
+## Two short lines saying how to win.
+pub func bonusGoal1(i: int): string {
+    if (i == B_CYCLE) { return "OUTRIDE THE WARDEN BIKES"; }
+    if (i == B_BLASTER) { return "BLAST EVERY RAIDING BIRD"; }
+    if (i == B_RHINO) { return "CLIMB TO THE TOP"; }
+    if (i == B_GROVE) { return "SPLAT THE CATERPILLAR"; }
+    return "CROSS ROAD AND RIVER";
+}
+
+pub func bonusGoal2(i: int): string {
+    if (i == B_CYCLE) { return "THEIR TRAILS ARE WALLS"; }
+    if (i == B_BLASTER) { return "SPACE FIRES"; }
+    if (i == B_RHINO) { return "AND KNOCK THE RHINO OFF"; }
+    if (i == B_GROVE) { return "BEFORE IT REACHES YOU"; }
+    return "FILL ALL FIVE WALLOWS";
+}
+
+## The shared sprite palette: one letter a colour. Hattie is p d k w f y (pink, dark pink, black, white, flower,
+## yellow). Returns -1 for '.' (transparent) and for letters it does not know.
+pub func pal(ch: int): int {
+    if (ch == 112) { return rgb(255, 150, 190); }  # p  Hattie pink
+    if (ch == 100) { return rgb(205, 95, 145); }   # d  Hattie dark pink
+    if (ch == 107) { return rgb(25, 12, 25); }     # k  black
+    if (ch == 119) { return rgb(255, 255, 255); }  # w  white
+    if (ch == 102) { return rgb(255, 70, 100); }   # f  flower
+    if (ch == 121) { return rgb(255, 225, 60); }   # y  yellow
+    if (ch == 114) { return rgb(230, 50, 40); }    # r  red
+    if (ch == 111) { return rgb(255, 150, 40); }   # o  orange
+    if (ch == 103) { return rgb(80, 200, 70); }    # g  green
+    if (ch == 71) { return rgb(30, 110, 40); }     # G  dark green
+    if (ch == 98) { return rgb(60, 120, 255); }    # b  blue
+    if (ch == 66) { return rgb(25, 40, 140); }     # B  dark blue
+    if (ch == 99) { return rgb(70, 230, 240); }    # c  cyan
+    if (ch == 110) { return rgb(150, 100, 50); }   # n  brown
+    if (ch == 78) { return rgb(85, 55, 25); }      # N  dark brown
+    if (ch == 115) { return rgb(240, 190, 150); }  # s  skin / tan
+    if (ch == 108) { return rgb(190, 190, 200); }  # l  light grey
+    if (ch == 76) { return rgb(95, 95, 110); }     # L  dark grey
+    if (ch == 109) { return rgb(230, 70, 220); }   # m  magenta
+    if (ch == 118) { return rgb(140, 80, 220); }   # v  violet
+    if (ch == 104) { return rgb(205, 175, 105); }  # h  khaki (a warden's hat)
+    if (ch == 117) { return rgb(120, 140, 60); }   # u  olive (a warden's shirt)
+    return -1;
+}
+
+## One sprite row: `row`'s letters through `pal`, each an sc x sc block, from (x, y); mirrored when `flip`.
+pub safe func spRow(edits s: Screen, row: string, x: int, y: int, sc: int, flip: bool): void {
+    let n = row.length();
+    var k = 0;
+    while (k < n) {
+        var sk = k;
+        if (flip) { sk = n - 1 - k; }
+        let c = pal(row.byteAt(sk));
+        if (c >= 0) {
+            if (sc == 1) { put(edits: s, x + k, y, c); } else { fill(edits: s, x + k * sc, y, sc, sc, c); }
+        }
+        k = k + 1;
+    }
+    return;
+}
+
+## One sprite row in a single colour `c` (a silhouette, a flash): every non-'.' letter.
+pub safe func spRowC(edits s: Screen, row: string, x: int, y: int, sc: int, flip: bool, c: int): void {
+    let n = row.length();
+    var k = 0;
+    while (k < n) {
+        var sk = k;
+        if (flip) { sk = n - 1 - k; }
+        if (row.byteAt(sk) != 46) { fill(edits: s, x + k * sc, y, sc, sc, c); }
+        k = k + 1;
+    }
+    return;
+}
+
+## Overlap of two boxes (x, y, w, h).
+pub func boxHit(ax: int, ay: int, aw: int, ah: int, bx: int, by: int, bw: int, bh: int): bool {
+    return ax < bx + bw and bx < ax + aw and ay < by + bh and by < ay + ah;
+}
+
+## A small deterministic random step for the bonus games: next state from `s` (keep it in the game's state).
+pub func lcg(s: int): int {
+    return (s * 1103515245 + 12345) % 2147483648;
+}
+
+## A number in [0, n) from an lcg state.
+pub func lcgBelow(s: int, n: int): int {
+    if (n <= 1) { return 0; }
+    var v = (s / 65536) % n;
+    if (v < 0) { v = 0 - v; }
+    return v;
+}

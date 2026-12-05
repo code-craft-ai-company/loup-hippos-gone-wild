@@ -1,0 +1,42 @@
+@mode(host.native)
+
+# grove — bonus game B_GROVE (see bonus.loup). A STUB until the real game lands: Space wins, Down loses.
+
+from hippos.arcade import (Screen, GW, GH, rgb, fill, clear, textC);
+from hippos.bonus import (Pad, Fx, fxPush, BONUS_RUN, BONUS_WON, BONUS_LOST, P_DOWN, BX_GOAL, B_GROVE, bonusName);
+
+pub unique class GroveGame {
+    pub var fx: Fx = Fx();
+    pub var t: int = 0;
+    pub var level: int = 1;
+    pub var score: int = 0;
+}
+
+pub safe func groveStart(edits m: GroveGame, seed: int, level: int): void {
+    m.t = 0;
+    m.level = level;
+    m.score = 0;
+    return;
+}
+
+pub safe func groveTick(edits m: GroveGame, reads p: Pad): int {
+    m.t = m.t + 1;
+    if (p.fire) {
+        m.score = 500;
+        fxPush(edits: m.fx, BX_GOAL);
+        return BONUS_WON;
+    }
+    if (p.held[P_DOWN] != 0) { return BONUS_LOST; }
+    return BONUS_RUN;
+}
+
+pub safe func groveDraw(edits m: GroveGame, edits s: Screen): void {
+    clear(edits: s, rgb(20, 10, 40));
+    textC(edits: s, bonusName(B_GROVE), 100, rgb(255, 225, 60), 1);
+    textC(edits: s, "STUB: SPACE WINS  DOWN LOSES", 120, rgb(200, 200, 220), 1);
+    return;
+}
+
+pub func groveScore(reads m: GroveGame): int {
+    return m.score;
+}

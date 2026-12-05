@@ -23,6 +23,14 @@ from loup.game.audio.mixer import (Mixer, mixerNew, mixerRenderTick);
 from loup.game.audio.sink import (AudioSink, sinkStart, sinkInput, sinkFrame, sinkStop);
 from hippos.arcade import (Screen, GW, GH, GPIX, TICK_NS, MIX_RATE, rgb, dim, put, fill, disc,
     fontInit, text, textC, pad, blit, fullDamage, sndTone, sndNoise, sndNotes, play);
+from hippos.bonus import (Pad, Fx, BONUS_RUN, BONUS_WON, BONUS_LOST, NBONUS, B_CYCLE, B_BLASTER, B_RHINO, B_GROVE,
+    B_DASH, HUD_H, BX_SHOOT, BX_HIT, BX_BOOM, BX_JUMP, BX_STEP, BX_PICKUP, BX_TURN, BX_SPLASH, BX_ROLL, BX_GOAL, NBX,
+    bonusName, bonusGoal1, bonusGoal2);
+from hippos.cycle import (CycleGame, cycleStart, cycleTick, cycleDraw, cycleScore);
+from hippos.blaster import (BlasterGame, blasterStart, blasterTick, blasterDraw, blasterScore);
+from hippos.rhino import (RhinoGame, rhinoStart, rhinoTick, rhinoDraw, rhinoScore);
+from hippos.grove import (GroveGame, groveStart, groveTick, groveDraw, groveScore);
+from hippos.dash import (DashGame, dashStart, dashTick, dashDraw, dashScore);
 
 const MW: int = 28;
 const MH: int = 27;
@@ -49,6 +57,14 @@ const ST_PLAY: int = 2;
 const ST_DYING: int = 3;
 const ST_DANCE: int = 4;
 const ST_OVER: int = 5;
+# the side tunnels are portals: she is pulled in, plays a bonus game, then comes out the far side (won) or is bounced
+const ST_PORTAL_IN: int = 6;
+const ST_BONUS: int = 7;
+const ST_PORTAL_OUT: int = 8;
+const PORTAL_PULL: int = 40;
+const PORTAL_CARD: int = 200;
+const PORTAL_OUT_T: int = 150;
+const GRACE_T: int = 90;
 
 # warden states
 const W_PEN: int = 0;
@@ -83,6 +99,10 @@ const SF_DANCE: int = 6;
 const SF_START: int = 7;
 const SF_MELON: int = 8;
 const SF_LIFE: int = 9;
+const SF_PORTAL: int = 10;
+const SF_WIN: int = 11;
+const SF_BOUNCE: int = 12;
+const NSF: int = 13;
 
 # the pen's exit (above the door) and inside
 const EXIT_X: int = 108;
@@ -169,10 +189,26 @@ unique class Game {
     pub var ticksRun: int = 0;
     # audio
     pub var mix: Mixer = Mixer();
-    pub var snd: buffer[int, 10];
+    pub var snd: buffer[int, 13];
+    pub var bsnd: buffer[int, 10];
     pub var audioT: int = 0;
     pub var seq: int = 0;
     pub var dummy: World = World();
+    # the portals and their bonus games
+    pub var pad: Pad = Pad();
+    pub var cyc: CycleGame = CycleGame();
+    pub var bla: BlasterGame = BlasterGame();
+    pub var rhi: RhinoGame = RhinoGame();
+    pub var gro: GroveGame = GroveGame();
+    pub var dsh: DashGame = DashGame();
+    pub var bonusIdx: int = 0;
+    pub var bonusNext: int = 0;
+    pub var bonusResult: int = 0;
+    pub var bonusPts: int = 0;
+    pub var visits: int = 0;
+    pub var exitDir: int = 1;
+    pub var graceT: int = 0;
+    pub var practice: bool = false;
 }
 
 var g_game: Option[Game] = None;
@@ -592,6 +628,47 @@ safe func soundsInit(edits g: Game): void {
     lf.push(1568);
     lf.push(2093);
     g.snd[SF_LIFE] = sndNotes(edits: g.mix, lf, 3600, 5500);
+    # the portal: a rising whoosh; a win fanfare; the bounce
+    g.snd[SF_PORTAL] = sndTone(edits: g.mix, 40000, 180, 1500, 5000, 0);
+    var wn: list[int] = [];
+    wn.push(523);
+    wn.push(659);
+    wn.push(784);
+    wn.push(1047);
+    wn.push(0);
+    wn.push(784);
+    wn.push(1047);
+    wn.push(1319);
+    g.snd[SF_WIN] = sndNotes(edits: g.mix, wn, 3600, 5500);
+    g.snd[SF_BOUNCE] = sndTone(edits: g.mix, 24000, 700, 110, 6000, 1);
+    # the bonus games' bank (bonus.loup's BX_*)
+    g.bsnd[BX_SHOOT] = sndTone(edits: g.mix, 4000, 1500, 500, 4500, 1);
+    g.bsnd[BX_HIT] = sndNoise(edits: g.mix, 7000, 18000, 6, 20);
+    g.bsnd[BX_BOOM] = sndNoise(edits: g.mix, 26000, 26000, 30, 60);
+    g.bsnd[BX_JUMP] = sndTone(edits: g.mix, 5000, 300, 900, 5000, 1);
+    g.bsnd[BX_STEP] = sndTone(edits: g.mix, 1200, 300, 250, 3500, 1);
+    var pk: list[int] = [];
+    pk.push(880);
+    pk.push(1175);
+    pk.push(1760);
+    g.bsnd[BX_PICKUP] = sndNotes(edits: g.mix, pk, 1800, 5000);
+    g.bsnd[BX_TURN] = sndTone(edits: g.mix, 1500, 700, 900, 3500, 0);
+    g.bsnd[BX_SPLASH] = sndNoise(edits: g.mix, 14000, 14000, 2, 6);
+    g.bsnd[BX_ROLL] = sndTone(edits: g.mix, 9000, 120, 90, 5000, 0);
+    var gl: list[int] = [];
+    gl.push(784);
+    gl.push(988);
+    gl.push(1175);
+    gl.push(1568);
+    g.bsnd[BX_GOAL] = sndNotes(edits: g.mix, gl, 2400, 5500);
+    return;
+}
+
+safe func bsfx(edits g: Game, id: int): void {
+    if (id >= 0 and id < NBX) {
+        play(edits: g.mix, g.audioT, g.seq, g.bsnd[id], 70);
+        g.seq = g.seq + 1;
+    }
     return;
 }
 
@@ -651,6 +728,7 @@ safe func placeActors(edits g: Game): void {
     g.hacc = 0;
     g.powerT = 0;
     g.tailT = 0;
+    g.graceT = 0;
     var i = 0;
     while (i < NW) {
         g.wacc[i] = 0;
@@ -700,6 +778,8 @@ safe func newGame(edits g: Game): void {
     g.lives = 3;
     g.level = 1;
     g.extraGiven = false;
+    g.bonusNext = 0;
+    g.visits = 0;
     newLevel(edits: g);
     sfx(edits: g, SF_START, 70);
     return;
@@ -766,9 +846,193 @@ safe func hippoStep(edits g: Game): void {
         g.hdir = g.want;
     }
     g.hmoving = true;
-    g.hx = wrapX(g.hx + dxOf(g.hdir));
+    let nx = g.hx + dxOf(g.hdir);
+    if (nx < 0 or nx >= GW) {
+        # off the edge of the maze: the side tunnel's portal takes her
+        enterPortal(edits: g);
+        return;
+    }
+    g.hx = wrapX(nx);
     g.hy = g.hy + dyOf(g.hdir);
     if (g.hdir == D_LEFT or g.hdir == D_RIGHT) { g.hface = g.hdir; }
+    return;
+}
+
+# --- the portals -----------------------------------------------------------------------------------------------------
+
+## Starts portal game `idx`: in a real game when she runs off the side of the maze, in practice from the title.
+safe func startPortal(edits g: Game, idx: int): void {
+    g.bonusIdx = idx;
+    g.bonusPts = 0;
+    g.state = ST_PORTAL_IN;
+    g.stateT = 0;
+    g.paused = false;
+    # practice starts at the title card: there is no maze tunnel to be pulled into
+    if (g.practice) { g.stateT = PORTAL_PULL; }
+    sfx(edits: g, SF_PORTAL, 70);
+    return;
+}
+
+safe func enterPortal(edits g: Game): void {
+    g.exitDir = g.hdir;
+    g.hmoving = false;
+    let idx = g.bonusNext;
+    g.bonusNext = (g.bonusNext + 1) % NBONUS;
+    startPortal(edits: g, idx);
+    return;
+}
+
+## The bonus game's level: harder with the stage and with each full round of the five.
+func bonusLevel(reads g: Game): int {
+    if (g.practice) { return 1; }
+    return 1 + (g.level - 1) / 2 + g.visits / NBONUS;
+}
+
+safe func bonusStart(edits g: Game): void {
+    let seed = rnd(edits: g, 1000000) + 1;
+    let lv = bonusLevel(g);
+    let i = g.bonusIdx;
+    if (i == B_CYCLE) { cycleStart(edits: g.cyc, seed, lv); }
+    if (i == B_BLASTER) { blasterStart(edits: g.bla, seed, lv); }
+    if (i == B_RHINO) { rhinoStart(edits: g.rhi, seed, lv); }
+    if (i == B_GROVE) { groveStart(edits: g.gro, seed, lv); }
+    if (i == B_DASH) { dashStart(edits: g.dsh, seed, lv); }
+    return;
+}
+
+## One tick of the bonus game, then its sounds; returns BONUS_RUN / BONUS_WON / BONUS_LOST.
+safe func bonusTick(edits g: Game): int {
+    var r = BONUS_RUN;
+    let i = g.bonusIdx;
+    if (i == B_CYCLE) { r = cycleTick(edits: g.cyc, g.pad); }
+    if (i == B_BLASTER) { r = blasterTick(edits: g.bla, g.pad); }
+    if (i == B_RHINO) { r = rhinoTick(edits: g.rhi, g.pad); }
+    if (i == B_GROVE) { r = groveTick(edits: g.gro, g.pad); }
+    if (i == B_DASH) { r = dashTick(edits: g.dsh, g.pad); }
+    var fq: list[int] = [];
+    var nq = 0;
+    if (i == B_CYCLE) {
+        while (nq < g.cyc.fx.n) { fq.push(g.cyc.fx.q[nq]); nq = nq + 1; }
+        g.cyc.fx.n = 0;
+    }
+    if (i == B_BLASTER) {
+        while (nq < g.bla.fx.n) { fq.push(g.bla.fx.q[nq]); nq = nq + 1; }
+        g.bla.fx.n = 0;
+    }
+    if (i == B_RHINO) {
+        while (nq < g.rhi.fx.n) { fq.push(g.rhi.fx.q[nq]); nq = nq + 1; }
+        g.rhi.fx.n = 0;
+    }
+    if (i == B_GROVE) {
+        while (nq < g.gro.fx.n) { fq.push(g.gro.fx.q[nq]); nq = nq + 1; }
+        g.gro.fx.n = 0;
+    }
+    if (i == B_DASH) {
+        while (nq < g.dsh.fx.n) { fq.push(g.dsh.fx.q[nq]); nq = nq + 1; }
+        g.dsh.fx.n = 0;
+    }
+    var k = 0;
+    while (k < nq) {
+        bsfx(edits: g, fq[k]);
+        k = k + 1;
+    }
+    return r;
+}
+
+func bonusScoreOf(reads g: Game): int {
+    let i = g.bonusIdx;
+    if (i == B_CYCLE) { return cycleScore(g.cyc); }
+    if (i == B_BLASTER) { return blasterScore(g.bla); }
+    if (i == B_RHINO) { return rhinoScore(g.rhi); }
+    if (i == B_GROVE) { return groveScore(g.gro); }
+    return dashScore(g.dsh);
+}
+
+safe func bonusDraw(edits g: Game): void {
+    let i = g.bonusIdx;
+    if (i == B_CYCLE) { cycleDraw(edits: g.cyc, edits: g.scr); }
+    if (i == B_BLASTER) { blasterDraw(edits: g.bla, edits: g.scr); }
+    if (i == B_RHINO) { rhinoDraw(edits: g.rhi, edits: g.scr); }
+    if (i == B_GROVE) { groveDraw(edits: g.gro, edits: g.scr); }
+    if (i == B_DASH) { dashDraw(edits: g.dsh, edits: g.scr); }
+    return;
+}
+
+## The keys are let go of on a change of scene, so a held arrow does not carry her straight back in.
+safe func releaseKeys(edits g: Game): void {
+    var d = 0;
+    while (d < 4) {
+        g.held[d] = 0;
+        g.pad.held[d] = 0;
+        d = d + 1;
+    }
+    g.want = -1;
+    g.pad.want = -1;
+    g.pad.fire = false;
+    g.pad.fireHeld = false;
+    g.firePressed = false;
+    return;
+}
+
+## Back to the maze: through to the far tunnel when she won, bounced back out of the near one when she lost.
+safe func leavePortal(edits g: Game): void {
+    releaseKeys(edits: g);
+    if (g.practice) {
+        g.practice = false;
+        g.state = ST_TITLE;
+        g.stateT = 0;
+        return;
+    }
+    let won = g.bonusResult == BONUS_WON;
+    var outLeft = g.exitDir == D_RIGHT;
+    if (not won) { outLeft = not outLeft; }
+    if (outLeft) {
+        g.hx = 0;
+        g.hdir = D_RIGHT;
+    } else {
+        g.hx = GW - 1;
+        g.hdir = D_LEFT;
+    }
+    g.hface = g.hdir;
+    g.hacc = 0;
+    g.graceT = GRACE_T;
+    g.state = ST_PLAY;
+    g.stateT = 0;
+    return;
+}
+
+safe func updatePortal(edits g: Game): void {
+    if (g.state == ST_PORTAL_IN) {
+        let skip = g.stateT > PORTAL_PULL + 60 and (g.pad.fire or g.enter);
+        if (g.stateT >= PORTAL_PULL + PORTAL_CARD or skip) {
+            releaseKeys(edits: g);
+            bonusStart(edits: g);
+            g.state = ST_BONUS;
+            g.stateT = 0;
+        }
+    } else if (g.state == ST_BONUS) {
+        if (g.paused) { return; }
+        let r = bonusTick(edits: g);
+        g.pad.fire = false;
+        if (r != BONUS_RUN) {
+            g.bonusResult = r;
+            g.bonusPts = bonusScoreOf(g);
+            if (r == BONUS_WON) {
+                g.bonusPts = g.bonusPts + 1000 * bonusLevel(g);
+                sfx(edits: g, SF_WIN, 75);
+            } else {
+                sfx(edits: g, SF_BOUNCE, 75);
+            }
+            if (not g.practice) {
+                addScore(edits: g, g.bonusPts);
+                g.visits = g.visits + 1;
+            }
+            g.state = ST_PORTAL_OUT;
+            g.stateT = 0;
+        }
+    } else if (g.state == ST_PORTAL_OUT) {
+        if (g.stateT >= PORTAL_OUT_T or (g.stateT > 50 and (g.pad.fire or g.enter))) { leavePortal(edits: g); }
+    }
     return;
 }
 
@@ -1052,6 +1316,7 @@ safe func updatePlay(edits g: Game): void {
     if (g.tailT > 0) { g.tailT = g.tailT - 1; }
     if (g.fireCool > 0) { g.fireCool = g.fireCool - 1; }
     if (g.popT > 0) { g.popT = g.popT - 1; }
+    if (g.graceT > 0) { g.graceT = g.graceT - 1; }
     if (g.powerT > 0) {
         g.powerT = g.powerT - 1;
         if (g.powerT == 0) {
@@ -1103,7 +1368,7 @@ safe func updatePlay(edits g: Game): void {
                 if (g.scared[j] != 0) {
                     # a scared warden backs off
                     g.wdir[j] = opposite(g.wdir[j]);
-                } else {
+                } else if (g.graceT == 0) {
                     caught(edits: g);
                     return;
                 }
@@ -1158,6 +1423,8 @@ safe func update(edits g: Game): void {
         }
     } else if (g.state == ST_PLAY) {
         if (not g.paused) { updatePlay(edits: g); }
+    } else if (g.state == ST_PORTAL_IN or g.state == ST_BONUS or g.state == ST_PORTAL_OUT) {
+        updatePortal(edits: g);
     } else if (g.state == ST_DYING) {
         if (g.stateT > 150) {
             if (g.lives <= 0) {
@@ -1260,8 +1527,9 @@ safe func drawTitle(edits g: Game): void {
     text(edits: g.scr, "GAME WARDENS", 128, 171, rgb(200, 200, 180), 1);
     disc(edits: g.scr, 54, 212, 4, rgb(255, 190, 40));
     text(edits: g.scr, "MANGO = POOP POWER!", 62, 209, rgb(255, 190, 40), 1);
-    text(edits: g.scr, "SPACE FIRES FROM HER TAIL", 38, 220, rgb(200, 200, 180), 1);
-    if ((g.tick / 30) % 2 == 0) { textC(edits: g.scr, "PRESS ENTER", 234, rgb(255, 255, 255), 1); }
+    text(edits: g.scr, "SPACE FIRES FROM HER TAIL", 38, 218, rgb(200, 200, 180), 1);
+    textC(edits: g.scr, "PORTALS: WIN TO PASS  1-5 PRACTICE", 227, rgb(160, 140, 255), 1);
+    if ((g.tick / 30) % 2 == 0) { textC(edits: g.scr, "PRESS ENTER", 236, rgb(255, 255, 255), 1); }
     textC(edits: g.scr, "ARROWS MOVE  P PAUSE  ESC QUIT", 246, rgb(130, 160, 120), 1);
     return;
 }
@@ -1280,7 +1548,102 @@ safe func drawParticles(edits g: Game): void {
     return;
 }
 
+## A swirling portal mouth centred at (cx, cy), `r` px tall at its biggest.
+safe func drawPortal(edits g: Game, cx: int, cy: int, r: int): void {
+    var k = 0;
+    while (k < 4) {
+        let rr = r - k * (r / 4);
+        let ph = (g.tick / 4 + k) % 4;
+        var c = rgb(150, 80, 255);
+        if (ph == 1) { c = rgb(80, 200, 255); }
+        if (ph == 2) { c = rgb(255, 120, 220); }
+        if (ph == 3) { c = rgb(60, 30, 140); }
+        if (rr > 0) { fill(edits: g.scr, cx - rr / 3, cy - rr, (rr * 2) / 3 + 1, rr * 2, c); }
+        k = k + 1;
+    }
+    return;
+}
+
+## The portal's title card: a spinning ring tunnel, the game's name, how to win.
+safe func drawCard(edits g: Game): void {
+    let t = g.tick;
+    var y = 0;
+    while (y < GH) {
+        let dy = y - 120;
+        var x = 0;
+        while (x < GW) {
+            let dx = x - 112;
+            let band = ((dx * dx + dy * dy * 2) / 300 + 64 - t / 2) % 8;
+            var c = rgb(20, 8, 45);
+            if (band == 0) { c = rgb(90, 40, 170); }
+            if (band == 1) { c = rgb(45, 20, 100); }
+            g.scr.fb[y * GW + x] = c;
+            x = x + 1;
+        }
+        y = y + 1;
+    }
+    let i = g.bonusIdx;
+    var top = "THROUGH THE PORTAL";
+    if (g.practice) { top = "PORTAL PRACTICE"; }
+    textC(edits: g.scr, top, 30, rgb(160, 210, 255), 1);
+    textC(edits: g.scr, bonusName(i), 52, rgb(255, 225, 60), 2);
+    var pose = SP_DANCE_A;
+    if ((t / 15) % 2 == 1) { pose = SP_DANCE_B; }
+    drawSp(edits: g, pose, 112, 112 - ((t / 15) % 2) * 3, false, 0, 0, 2, 12);
+    fill(edits: g.scr, 20, 148, GW - 40, 34, rgb(10, 5, 25));
+    textC(edits: g.scr, bonusGoal1(i), 154, rgb(240, 240, 255), 1);
+    textC(edits: g.scr, bonusGoal2(i), 168, rgb(240, 240, 255), 1);
+    if (not g.practice) {
+        textC(edits: g.scr, "WIN TO COME OUT THE FAR SIDE", 196, rgb(130, 230, 140), 1);
+        textC(edits: g.scr, "LOSE AND THE PORTAL BOUNCES YOU", 208, rgb(255, 150, 130), 1);
+    }
+    if ((t / 20) % 2 == 0) { textC(edits: g.scr, "GET READY!", 232, rgb(255, 255, 255), 1); }
+    return;
+}
+
+## The bonus game's screen, the bar along the top, and the result banner once it is over.
+safe func drawBonus(edits g: Game): void {
+    bonusDraw(edits: g);
+    fill(edits: g.scr, 0, 0, GW, HUD_H, rgb(8, 8, 16));
+    text(edits: g.scr, bonusName(g.bonusIdx), 4, 3, rgb(255, 150, 190), 1);
+    var sc = bonusScoreOf(g);
+    if (g.state == ST_PORTAL_OUT) { sc = g.bonusPts; }
+    if (not g.practice) {
+        sc = g.score + sc;
+        if (g.state == ST_PORTAL_OUT) { sc = g.score; }
+    }
+    text(edits: g.scr, pad(sc, 6), GW - 40, 3, rgb(240, 245, 230), 1);
+    if (g.paused) {
+        fill(edits: g.scr, 70, 116, GW - 140, 18, rgb(10, 5, 25));
+        textC(edits: g.scr, "PAUSED", 122, rgb(255, 255, 255), 1);
+    }
+    if (g.state == ST_PORTAL_OUT) {
+        let won = g.bonusResult == BONUS_WON;
+        var edge = rgb(255, 110, 90);
+        if (won) { edge = rgb(120, 230, 120); }
+        fill(edits: g.scr, 16, 92, GW - 32, 72, edge);
+        fill(edits: g.scr, 18, 94, GW - 36, 68, rgb(12, 8, 24));
+        if (won) {
+            textC(edits: g.scr, "YOU MADE IT!", 102, rgb(120, 230, 120), 2);
+            textC(edits: g.scr, "OUT THROUGH THE FAR SIDE", 140, rgb(220, 230, 220), 1);
+        } else {
+            textC(edits: g.scr, "BOUNCED!", 102, rgb(255, 110, 90), 2);
+            textC(edits: g.scr, "BACK OUT THE WAY SHE CAME", 140, rgb(220, 230, 220), 1);
+        }
+        textC(edits: g.scr, "+" + g.bonusPts.to_string(), 124, rgb(255, 225, 60), 1);
+    }
+    return;
+}
+
 safe func draw(edits g: Game): void {
+    if (g.state == ST_BONUS or g.state == ST_PORTAL_OUT) {
+        drawBonus(edits: g);
+        return;
+    }
+    if (g.state == ST_PORTAL_IN and g.stateT >= PORTAL_PULL) {
+        drawCard(edits: g);
+        return;
+    }
     let flash = g.state == ST_DANCE and (g.stateT / 12) % 2 == 1;
     var i = 0;
     while (i < GPIX) {
@@ -1312,6 +1675,21 @@ safe func draw(edits g: Game): void {
             tx = tx + 1;
         }
         ty = ty + 1;
+    }
+    # the portal mouths at the ends of the side tunnels
+    var pyy = 0;
+    while (pyy < MH) {
+        if (g.maze[pyy * MW] != C_WALL) {
+            var rl = 5;
+            var rr = 5;
+            if (g.state == ST_PORTAL_IN) {
+                let grow = 5 + (g.stateT * 6) / PORTAL_PULL;
+                if (g.exitDir == D_LEFT) { rl = grow; } else { rr = grow; }
+            }
+            drawPortal(edits: g, 1, MY + pyy * 8 + 4, rl);
+            drawPortal(edits: g, GW - 2, MY + pyy * 8 + 4, rr);
+        }
+        pyy = pyy + 1;
     }
     if (g.melonT > 0 and (g.melonT > 120 or (g.melonT / 6) % 2 == 0)) { drawMelon(edits: g, START_X, MY + START_Y); }
     # poop and puddles
@@ -1358,6 +1736,10 @@ safe func draw(edits g: Game): void {
         let flip = (g.stateT / 30) % 2 == 1;
         drawSp(edits: g, pose, 112, MY + 88 - hop, flip, 0, 0, 2, 12);
         textC(edits: g.scr, "STAGE CLEAR!", MY + 112, rgb(255, 225, 60), 1);
+    } else if (g.state == ST_PORTAL_IN) {
+        # pulled into the portal: she spins and shrinks away
+        let shownP = 12 - (g.stateT * 12) / PORTAL_PULL;
+        if (shownP > 0) { drawSp(edits: g, SP_HIPPO_OPEN, g.hx, MY + g.hy, (g.stateT / 4) % 2 == 1, 0, 0, 1, shownP); }
     } else if (g.state == ST_DYING) {
         # she spins, then sinks out of sight
         let flipD = (g.stateT / 6) % 2 == 1;
@@ -1372,7 +1754,8 @@ safe func draw(edits g: Game): void {
             id = SP_HIPPO_TAIL;
             if (open) { id = SP_HIPPO_TAIL_OPEN; }
         }
-        drawSp(edits: g, id, g.hx, MY + g.hy, g.hface == D_LEFT, 0, 0, 1, 12);
+        # she blinks while the portal's grace lasts
+        if (g.graceT == 0 or (g.tick / 4) % 2 == 0) { drawSp(edits: g, id, g.hx, MY + g.hy, g.hface == D_LEFT, 0, 0, 1, 12); }
     }
     drawParticles(edits: g);
     if (g.popT > 0) { text(edits: g.scr, g.popV.to_string(), g.popX, g.popY, rgb(255, 240, 160), 1); }
@@ -1415,12 +1798,28 @@ safe func onKey(edits g: Game, k: int, down: bool, rep: bool): void {
                 }
             }
         }
+        # the bonus games see the same keys (D_RIGHT..D_DOWN are bonus.loup's P_RIGHT..P_DOWN)
+        var h = 0;
+        while (h < 4) {
+            g.pad.held[h] = g.held[h];
+            h = h + 1;
+        }
+        g.pad.want = g.want;
     }
+    if (k == KEY_SPACE) { g.pad.fireHeld = down; }
     if (down and not rep) {
-        if (k == KEY_SPACE) { g.firePressed = true; }
+        if (k == KEY_SPACE) {
+            g.firePressed = true;
+            g.pad.fire = true;
+        }
         if (k == KEY_ENTER) { g.enter = true; }
-        if (k == 80 and g.state == ST_PLAY) { g.paused = not g.paused; }
+        if (k == 80 and (g.state == ST_PLAY or g.state == ST_BONUS)) { g.paused = not g.paused; }
         if (k == KEY_ESCAPE) { g.quit = true; }
+        # on the title, 1 to 5 practise a portal game
+        if (g.state == ST_TITLE and k >= 49 and k < 49 + NBONUS) {
+            g.practice = true;
+            startPortal(edits: g, k - 49);
+        }
     }
     return;
 }
