@@ -1,0 +1,1536 @@
+@mode(host.native)
+
+# Hippos Gone Wild — an original maze-chase game on Loup's Win32 game backend. Hattie the hippo munches her way round
+# the watering-hole maze while four game wardens try to catch her. A golden mango gives her poop power: Space lifts
+# her tail and fires behind her, and a warden who is hit slips and is carried back to the pen. When she clears a stage
+# she dances. Keyboard: arrows (or W A S D) move, Space fires during poop power, P pauses, Enter starts, Esc quits.
+# Built for host.native with the "ui", "ui.desktop" grant.
+#
+# Pieces of the Loup game stack it runs on: loup.ui.backend.win32 (window, paced frame loop, keyboard, waveOut sink),
+# loup.game.audio (sound bank, mixer, sink), loup.game.core.rng (the deterministic random streams).
+
+from loup.ui.error import (UiError);
+from loup.ui.core.frame import (DamageSet);
+from loup.ui.backend.contract import (FrameInputs, InputEvent, inputCount, inputRecord, inputEvent, KEY_LEFT,
+    KEY_RIGHT, KEY_UP, KEY_DOWN, KEY_SPACE, KEY_ENTER, KEY_ESCAPE);
+from loup.ui.backend.win32.sys import (Sys);
+from loup.ui.backend.common.frameclient import (FrameClient);
+from loup.ui.backend.win32.backend import (WinConfig, WinLoop, winAcquire, winOpen, winClose, winRun, winRunResult,
+    winRequestClose, winBackend);
+from loup.game.core.world import (World);
+from loup.game.core.rng import (RngStream, rngStream, rngBelow);
+from loup.game.audio.mixer import (Mixer, mixerNew, mixerRenderTick);
+from loup.game.audio.sink import (AudioSink, sinkStart, sinkInput, sinkFrame, sinkStop);
+from hippos.arcade import (Screen, GW, GH, GPIX, TICK_NS, MIX_RATE, rgb, dim, put, fill, disc,
+    fontInit, text, textC, pad, blit, fullDamage, sndTone, sndNoise, sndNotes, play);
+
+const MW: int = 28;
+const MH: int = 27;
+const MY: int = 16;
+
+# cells
+const C_PATH: int = 0;
+const C_WALL: int = 1;
+const C_DOT: int = 2;
+const C_MANGO: int = 3;
+const C_DOOR: int = 4;
+const C_PEN: int = 5;
+
+# directions
+const D_RIGHT: int = 0;
+const D_LEFT: int = 1;
+const D_UP: int = 2;
+const D_DOWN: int = 3;
+
+# game states
+const ST_TITLE: int = 0;
+const ST_READY: int = 1;
+const ST_PLAY: int = 2;
+const ST_DYING: int = 3;
+const ST_DANCE: int = 4;
+const ST_OVER: int = 5;
+
+# warden states
+const W_PEN: int = 0;
+const W_LEAVE: int = 1;
+const W_ACTIVE: int = 2;
+const W_RETURN: int = 3;
+const W_ENTER: int = 4;
+
+const NW: int = 4;
+const MAX_POOP: int = 4;
+const MAX_PARTS: int = 120;
+const TRAIL: int = 16;
+
+# sprites (12 rows of 16 in Game.rows)
+const SP_HIPPO: int = 0;
+const SP_HIPPO_OPEN: int = 1;
+const SP_HIPPO_TAIL: int = 2;
+const SP_HIPPO_TAIL_OPEN: int = 3;
+const SP_DANCE_A: int = 4;
+const SP_DANCE_B: int = 5;
+const SP_WARDEN_A: int = 6;
+const SP_WARDEN_B: int = 7;
+
+# sounds
+const SF_CHOMP_A: int = 0;
+const SF_CHOMP_B: int = 1;
+const SF_MANGO: int = 2;
+const SF_POOP: int = 3;
+const SF_BONK: int = 4;
+const SF_CAUGHT: int = 5;
+const SF_DANCE: int = 6;
+const SF_START: int = 7;
+const SF_MELON: int = 8;
+const SF_LIFE: int = 9;
+
+# the pen's exit (above the door) and inside
+const EXIT_X: int = 108;
+const EXIT_Y: int = 68;
+const PEN_Y: int = 88;
+const START_X: int = 108;
+const START_Y: int = 140;
+
+unique class Game {
+    pub var scr: Screen = Screen();
+    pub var bg: buffer[int, 57344];
+    pub var bgFlash: buffer[int, 57344];
+    pub var rows: list[string] = [];
+    pub var maze: buffer[int, 756];
+    pub var dotsLeft: int = 0;
+    pub var dotsEaten: int = 0;
+    pub var state: int = 0;
+    pub var stateT: int = 0;
+    pub var tick: int = 0;
+    pub var score: int = 0;
+    pub var hi: int = 0;
+    pub var lives: int = 3;
+    pub var level: int = 1;
+    pub var extraGiven: bool = false;
+    pub var paused: bool = false;
+    pub var quit: bool = false;
+    # keys: the most recent direction pressed, and whether it is still held
+    pub var want: int = -1;
+    pub var held: buffer[int, 4];
+    pub var firePressed: bool = false;
+    pub var enter: bool = false;
+    # Hattie
+    pub var hx: int = 108;
+    pub var hy: int = 140;
+    pub var hdir: int = 1;
+    pub var hface: int = 1;
+    pub var hacc: int = 0;
+    pub var hmoving: bool = false;
+    pub var chompT: int = 0;
+    pub var chompAlt: int = 0;
+    pub var tailT: int = 0;
+    pub var powerT: int = 0;
+    pub var combo: int = 0;
+    pub var trailX: buffer[int, 16];
+    pub var trailY: buffer[int, 16];
+    pub var trailAt: int = 0;
+    # the wardens
+    pub var wx: buffer[int, 4];
+    pub var wy: buffer[int, 4];
+    pub var wdir: buffer[int, 4];
+    pub var wstate: buffer[int, 4];
+    pub var wacc: buffer[int, 4];
+    pub var wT: buffer[int, 4];
+    pub var scared: buffer[int, 4];
+    pub var modeT: int = 0;
+    pub var modeIdx: int = 0;
+    pub var chase: bool = false;
+    # poop
+    pub var px: buffer[int, 4];
+    pub var py: buffer[int, 4];
+    pub var pdir: buffer[int, 4];
+    pub var pon: buffer[int, 4];
+    pub var puddle: buffer[int, 4];
+    pub var fireCool: int = 0;
+    # the melon bonus and score pop-ups
+    pub var melonT: int = 0;
+    pub var melonsShown: int = 0;
+    pub var popX: int = 0;
+    pub var popY: int = 0;
+    pub var popV: int = 0;
+    pub var popT: int = 0;
+    # particles (x16 fixed point; kind 0 spark, 1 note, 2 heart)
+    pub var qx: buffer[int, 120];
+    pub var qy: buffer[int, 120];
+    pub var qvx: buffer[int, 120];
+    pub var qvy: buffer[int, 120];
+    pub var ql: buffer[int, 120];
+    pub var qc: buffer[int, 120];
+    pub var qk: buffer[int, 120];
+    pub var qNext: int = 0;
+    pub var rng: RngStream = rngStream(11, 0, 0);
+    # timing
+    pub var t0: int = -1;
+    pub var ticksRun: int = 0;
+    # audio
+    pub var mix: Mixer = Mixer();
+    pub var snd: buffer[int, 10];
+    pub var audioT: int = 0;
+    pub var seq: int = 0;
+    pub var dummy: World = World();
+}
+
+var g_game: Option[Game] = None;
+var g_sink: Option[AudioSink] = None;
+var g_sys: Option[Sys] = None;
+## Esc asks the window to close (once), as the title bar's close does.
+var g_quitAsked: bool = false;
+
+safe func rnd(edits g: Game, n: int): int {
+    if (n <= 1) { return 0; }
+    return rngBelow(edits: g.rng, n).unwrap();
+}
+
+safe func sfx(edits g: Game, id: int, gain: int): void {
+    play(edits: g.mix, g.audioT, g.seq, g.snd[id], gain);
+    g.seq = g.seq + 1;
+    return;
+}
+
+func dxOf(d: int): int {
+    if (d == D_RIGHT) { return 1; }
+    if (d == D_LEFT) { return -1; }
+    return 0;
+}
+
+func dyOf(d: int): int {
+    if (d == D_DOWN) { return 1; }
+    if (d == D_UP) { return -1; }
+    return 0;
+}
+
+func opposite(d: int): int {
+    if (d == D_RIGHT) { return D_LEFT; }
+    if (d == D_LEFT) { return D_RIGHT; }
+    if (d == D_UP) { return D_DOWN; }
+    return D_UP;
+}
+
+func wrapX(x: int): int {
+    if (x < 0) { return x + GW; }
+    if (x >= GW) { return x - GW; }
+    return x;
+}
+
+# --- the maze --------------------------------------------------------------------------------------------------------
+
+safe func mazeRow(edits g: Game, y: int, row: string): void {
+    var x = 0;
+    while (x < MW) {
+        let c = row.byteAt(x);
+        var v = C_PATH;
+        if (c == 35) { v = C_WALL; }
+        if (c == 46) { v = C_DOT; }
+        if (c == 111) { v = C_MANGO; }
+        if (c == 61) { v = C_DOOR; }
+        if (c == 72) { v = C_PEN; }
+        g.maze[y * MW + x] = v;
+        x = x + 1;
+    }
+    return;
+}
+
+safe func mazeReset(edits g: Game): void {
+    mazeRow(edits: g, 0, "############################");
+    mazeRow(edits: g, 1, "#............##............#");
+    mazeRow(edits: g, 2, "#.####.#####.##.#####.####.#");
+    mazeRow(edits: g, 3, "#o####.#####.##.#####.####o#");
+    mazeRow(edits: g, 4, "#..........................#");
+    mazeRow(edits: g, 5, "#.####.##.########.##.####.#");
+    mazeRow(edits: g, 6, "#......##....##....##......#");
+    mazeRow(edits: g, 7, "######.#####.##.#####.######");
+    mazeRow(edits: g, 8, "######.#     ..     #.######");
+    mazeRow(edits: g, 9, "######.# ###====### #.######");
+    mazeRow(edits: g, 10, "      .  #HHHHHHHH#  .      ");
+    mazeRow(edits: g, 11, "######.# #HHHHHHHH# #.######");
+    mazeRow(edits: g, 12, "######.# ########## #.######");
+    mazeRow(edits: g, 13, "######.#            #.######");
+    mazeRow(edits: g, 14, "######.# ########## #.######");
+    mazeRow(edits: g, 15, "#............##............#");
+    mazeRow(edits: g, 16, "#.####.#####.##.#####.####.#");
+    mazeRow(edits: g, 17, "#....#.......  .......#....#");
+    mazeRow(edits: g, 18, "####.#.##.########.##.#.####");
+    mazeRow(edits: g, 19, "#......##....##....##......#");
+    mazeRow(edits: g, 20, "#.##########.##.##########.#");
+    mazeRow(edits: g, 21, "#.##########.##.##########.#");
+    mazeRow(edits: g, 22, "#..........................#");
+    mazeRow(edits: g, 23, "#.####.##.########.##.####.#");
+    mazeRow(edits: g, 24, "#o####.##.########.##.####o#");
+    mazeRow(edits: g, 25, "#..........................#");
+    mazeRow(edits: g, 26, "############################");
+    var n = 0;
+    var i = 0;
+    while (i < MW * MH) {
+        if (g.maze[i] == C_DOT or g.maze[i] == C_MANGO) { n = n + 1; }
+        i = i + 1;
+    }
+    g.dotsLeft = n;
+    g.dotsEaten = 0;
+    return;
+}
+
+func cellOf(reads g: Game, tx: int, ty: int): int {
+    if (ty < 0 or ty >= MH) { return C_WALL; }
+    var x = tx % MW;
+    if (x < 0) { x = x + MW; }
+    return g.maze[ty * MW + x];
+}
+
+func walkable(reads g: Game, tx: int, ty: int): bool {
+    let c = cellOf(g, tx, ty);
+    return c == C_PATH or c == C_DOT or c == C_MANGO;
+}
+
+## The wall art: bush-green blocks with a bright rim where they meet the paths; `flash` paints them pale.
+safe func paintMaze(edits g: Game, flash: bool): void {
+    var y = 0;
+    while (y < GH) {
+        var x = 0;
+        let c = rgb(6, 14 + (y * 10) / GH, 10);
+        while (x < GW) {
+            g.scr.fb[y * GW + x] = c;
+            x = x + 1;
+        }
+        y = y + 1;
+    }
+    var fillC = rgb(24, 70, 34);
+    var rimC = rgb(120, 210, 90);
+    if (flash) {
+        fillC = rgb(200, 220, 255);
+        rimC = rgb(255, 255, 255);
+    }
+    var ty = 0;
+    while (ty < MH) {
+        var tx = 0;
+        while (tx < MW) {
+            let c = cellOf(g, tx, ty);
+            let x0 = tx * 8;
+            let y0 = MY + ty * 8;
+            if (c == C_WALL) {
+                fill(edits: g.scr, x0, y0, 8, 8, fillC);
+                if (cellOf(g, tx, ty - 1) != C_WALL) { fill(edits: g.scr, x0, y0, 8, 1, rimC); }
+                if (cellOf(g, tx, ty + 1) != C_WALL) { fill(edits: g.scr, x0, y0 + 7, 8, 1, rimC); }
+                if (tx > 0 and cellOf(g, tx - 1, ty) != C_WALL) { fill(edits: g.scr, x0, y0, 1, 8, rimC); }
+                if (tx < MW - 1 and cellOf(g, tx + 1, ty) != C_WALL) { fill(edits: g.scr, x0 + 7, y0, 1, 8, rimC); }
+            }
+            if (c == C_DOOR) { fill(edits: g.scr, x0, y0 + 3, 8, 2, rgb(255, 150, 190)); }
+            if (c == C_PEN) { fill(edits: g.scr, x0, y0, 8, 8, rgb(30, 26, 18)); }
+            tx = tx + 1;
+        }
+        ty = ty + 1;
+    }
+    return;
+}
+
+safe func backdropInit(edits g: Game): void {
+    paintMaze(edits: g, true);
+    var i = 0;
+    while (i < GPIX) {
+        g.bgFlash[i] = g.scr.fb[i];
+        i = i + 1;
+    }
+    paintMaze(edits: g, false);
+    i = 0;
+    while (i < GPIX) {
+        g.bg[i] = g.scr.fb[i];
+        i = i + 1;
+    }
+    return;
+}
+
+# --- sprites ---------------------------------------------------------------------------------------------------------
+
+safe func sp(edits g: Game, r0: string, r1: string, r2: string, r3: string, r4: string, r5: string, r6: string,
+        r7: string, r8: string, r9: string, r10: string, r11: string): void {
+    g.rows.push(r0);
+    g.rows.push(r1);
+    g.rows.push(r2);
+    g.rows.push(r3);
+    g.rows.push(r4);
+    g.rows.push(r5);
+    g.rows.push(r6);
+    g.rows.push(r7);
+    g.rows.push(r8);
+    g.rows.push(r9);
+    g.rows.push(r10);
+    g.rows.push(r11);
+    return;
+}
+
+safe func spritesInit(edits g: Game): void {
+    # Hattie, facing right: flower, ear, eyelash, eye; mouth closed / open; tail down / lifted
+    sp(edits: g,
+        "..........fff...",
+        ".........ffyff..",
+        "...pppp...fffdd.",
+        "..pppppppppkpppp",
+        ".ppppppppppwkppp",
+        "dppppppppppppppp",
+        ".pppppppppppppkp",
+        ".pppppppppppdddd",
+        ".ppppppppppppppp",
+        "..pppppppppppp..",
+        "..pp..pp...pp.pp",
+        "..dd..dd...dd.dd");
+    sp(edits: g,
+        "..........fff...",
+        ".........ffyff..",
+        "...pppp...fffdd.",
+        "..pppppppppkpppp",
+        ".ppppppppppwkppp",
+        "dppppppppppppppp",
+        ".pppppppppppppkk",
+        ".pppppppppppwkkk",
+        ".ppppppppppppwkk",
+        "..pppppppppppp..",
+        "..pp..pp...pp.pp",
+        "..dd..dd...dd.dd");
+    sp(edits: g,
+        "..........fff...",
+        ".........ffyff..",
+        "...pppp...fffdd.",
+        "d.pppppppppkpppp",
+        "dppppppppppwkppp",
+        ".ppppppppppppppp",
+        ".pppppppppppppkp",
+        ".pppppppppppdddd",
+        ".ppppppppppppppp",
+        "..pppppppppppp..",
+        "..pp..pp...pp.pp",
+        "..dd..dd...dd.dd");
+    sp(edits: g,
+        "..........fff...",
+        ".........ffyff..",
+        "...pppp...fffdd.",
+        "d.pppppppppkpppp",
+        "dppppppppppwkppp",
+        ".ppppppppppppppp",
+        ".pppppppppppppkk",
+        ".pppppppppppwkkk",
+        ".ppppppppppppwkk",
+        "..pppppppppppp..",
+        "..pp..pp...pp.pp",
+        "..dd..dd...dd.dd");
+    # Hattie dancing, facing out: arms out / arms up
+    sp(edits: g,
+        "......fff.......",
+        ".....ffyff......",
+        "...dd.fff..dd...",
+        "...pppppppppp...",
+        "..ppkppppppkpp..",
+        "..ppwkppppwkpp..",
+        "..pppppppppppp..",
+        ".pppkppppppkppp.",
+        "pp.pppwwwwppp.pp",
+        "p..pppppppppp..p",
+        "....pp....pp....",
+        "...ddd....ddd...");
+    sp(edits: g,
+        "......fff.......",
+        ".....ffyff......",
+        "pp.dd.fff..dd.pp",
+        ".p.pppppppppp.p.",
+        "..ppkppppppkpp..",
+        "..ppwkppppwkpp..",
+        "..pppppppppppp..",
+        ".pppkppppppkppp.",
+        "...pppwwwwppp...",
+        "...pppppppppp...",
+        "...pp......pp...",
+        "..ddd......ddd..");
+    # a game warden: safari hat, badge, boots; two strides
+    sp(edits: g,
+        ".....hhhhhh.....",
+        "....hHHHHHHh....",
+        "..hhhhhhhhhhhh..",
+        ".....ssssss.....",
+        ".....skssks.....",
+        ".....ssssss.....",
+        "....uuuuuuuu....",
+        "...uuuuubuuuu...",
+        "..s.uuuuuuuu.s..",
+        "....nnnnnnnn....",
+        "....nnn..nnn....",
+        "...BBB....BBB...");
+    sp(edits: g,
+        ".....hhhhhh.....",
+        "....hHHHHHHh....",
+        "..hhhhhhhhhhhh..",
+        ".....ssssss.....",
+        ".....skssks.....",
+        ".....ssssss.....",
+        "....uuuuuuuu....",
+        "...uuuuubuuuu...",
+        "..s.uuuuuuuu.s..",
+        "....nnnnnnnn....",
+        ".....nn..nn.....",
+        "....BB....BB....");
+    return;
+}
+
+## Palette: 'u' is the warden's shirt; mode 1 = scared (pale), mode 2 = splattered (brown-grey).
+func palette(ch: int, shirt: int, mode: int): int {
+    if (ch == 112) { return rgb(255, 150, 190); }  # p
+    if (ch == 100) { return rgb(205, 95, 145); }   # d
+    if (ch == 107) { return rgb(25, 12, 25); }     # k
+    if (ch == 119) { return rgb(255, 255, 255); }  # w
+    if (ch == 102) { return rgb(255, 70, 100); }   # f
+    if (ch == 121) { return rgb(255, 225, 60); }   # y
+    if (mode == 1) {
+        if (ch == 117) { return rgb(150, 190, 255); }
+        if (ch == 115) { return rgb(210, 230, 200); }
+        if (ch == 104 or ch == 72) { return rgb(190, 200, 230); }
+        return rgb(120, 130, 170);
+    }
+    if (mode == 2) {
+        if (ch == 104 or ch == 72) { return rgb(150, 110, 60); }
+        return rgb(110, 80, 50);
+    }
+    if (ch == 104) { return rgb(205, 175, 105); }  # h
+    if (ch == 72) { return rgb(110, 80, 40); }     # H
+    if (ch == 115) { return rgb(240, 190, 150); }  # s
+    if (ch == 117) { return shirt; }               # u
+    if (ch == 98) { return rgb(255, 215, 60); }    # b
+    if (ch == 110) { return rgb(95, 85, 55); }     # n
+    if (ch == 66) { return rgb(60, 40, 20); }      # B
+    return rgb(255, 0, 255);
+}
+
+## Sprite `id` centred at (cx, cy) in screen px, `sc` px a cell, flipped left-right when `flip`; only the top `rowsShown`.
+safe func drawSp(edits g: Game, id: int, cx: int, cy: int, flip: bool, shirt: int, mode: int, sc: int,
+        rowsShown: int): void {
+    let x0 = cx - 8 * sc;
+    let y0 = cy - 6 * sc;
+    var r = 0;
+    while (r < 12 and r < rowsShown) {
+        let row = g.rows[id * 12 + r];
+        var k = 0;
+        while (k < 16) {
+            var sk = k;
+            if (flip) { sk = 15 - k; }
+            let ch = row.byteAt(sk);
+            if (ch != 46) { fill(edits: g.scr, x0 + k * sc, y0 + r * sc, sc, sc, palette(ch, shirt, mode)); }
+            k = k + 1;
+        }
+        r = r + 1;
+    }
+    return;
+}
+
+func shirtOf(i: int): int {
+    if (i == 0) { return rgb(120, 140, 60); }
+    if (i == 1) { return rgb(40, 150, 150); }
+    if (i == 2) { return rgb(235, 135, 40); }
+    return rgb(150, 95, 190);
+}
+
+func nameOf(i: int): string {
+    if (i == 0) { return "CHIEF"; }
+    if (i == 1) { return "TRACKER"; }
+    if (i == 2) { return "ROOKIE"; }
+    return "GUARD";
+}
+
+# --- the sounds ------------------------------------------------------------------------------------------------------
+
+safe func soundsInit(edits g: Game): void {
+    g.snd[SF_CHOMP_A] = sndTone(edits: g.mix, 2600, 420, 180, 5000, 1);
+    g.snd[SF_CHOMP_B] = sndTone(edits: g.mix, 2600, 200, 380, 5000, 1);
+    var mn: list[int] = [];
+    mn.push(523);
+    mn.push(659);
+    mn.push(784);
+    mn.push(1047);
+    mn.push(1319);
+    g.snd[SF_MANGO] = sndNotes(edits: g.mix, mn, 2400, 5500);
+    g.snd[SF_POOP] = sndNoise(edits: g.mix, 9000, 26000, 24, 40);
+    g.snd[SF_BONK] = sndTone(edits: g.mix, 14000, 900, 140, 7000, 1);
+    g.snd[SF_CAUGHT] = sndTone(edits: g.mix, 60000, 700, 70, 6000, 0);
+    # Hattie's dance tune
+    var dn: list[int] = [];
+    dn.push(784);
+    dn.push(0);
+    dn.push(659);
+    dn.push(784);
+    dn.push(880);
+    dn.push(784);
+    dn.push(659);
+    dn.push(0);
+    dn.push(523);
+    dn.push(587);
+    dn.push(659);
+    dn.push(523);
+    dn.push(784);
+    dn.push(0);
+    dn.push(784);
+    dn.push(1047);
+    g.snd[SF_DANCE] = sndNotes(edits: g.mix, dn, 7200, 5500);
+    var sn: list[int] = [];
+    sn.push(392);
+    sn.push(494);
+    sn.push(587);
+    sn.push(784);
+    sn.push(0);
+    sn.push(587);
+    sn.push(784);
+    g.snd[SF_START] = sndNotes(edits: g.mix, sn, 5400, 5500);
+    var ml: list[int] = [];
+    ml.push(1047);
+    ml.push(1319);
+    ml.push(1568);
+    ml.push(2093);
+    g.snd[SF_MELON] = sndNotes(edits: g.mix, ml, 2400, 5000);
+    var lf: list[int] = [];
+    lf.push(1319);
+    lf.push(1568);
+    lf.push(1319);
+    lf.push(1568);
+    lf.push(2093);
+    g.snd[SF_LIFE] = sndNotes(edits: g.mix, lf, 3600, 5500);
+    return;
+}
+
+# --- particles and scoring -------------------------------------------------------------------------------------------
+
+safe func spark(edits g: Game, x: int, y: int, c: int, n: int, kind: int): void {
+    var i = 0;
+    while (i < n) {
+        let k = g.qNext;
+        g.qNext = (g.qNext + 1) % MAX_PARTS;
+        g.qx[k] = x * 16;
+        g.qy[k] = y * 16;
+        g.qk[k] = kind;
+        g.qc[k] = c;
+        if (kind == 0) {
+            g.qvx[k] = rnd(edits: g, 41) - 20;
+            g.qvy[k] = rnd(edits: g, 41) - 24;
+            g.ql[k] = 14 + rnd(edits: g, 18);
+        } else {
+            g.qvx[k] = rnd(edits: g, 17) - 8;
+            g.qvy[k] = 0 - 10 - rnd(edits: g, 10);
+            g.ql[k] = 50 + rnd(edits: g, 30);
+        }
+        i = i + 1;
+    }
+    return;
+}
+
+safe func addScore(edits g: Game, n: int): void {
+    g.score = g.score + n;
+    if (g.score > g.hi) { g.hi = g.score; }
+    if (not g.extraGiven and g.score >= 10000) {
+        g.extraGiven = true;
+        g.lives = g.lives + 1;
+        sfx(edits: g, SF_LIFE, 70);
+    }
+    return;
+}
+
+safe func popup(edits g: Game, x: int, y: int, v: int): void {
+    g.popX = x;
+    g.popY = y;
+    g.popV = v;
+    g.popT = 70;
+    return;
+}
+
+# --- setting up ------------------------------------------------------------------------------------------------------
+
+safe func placeActors(edits g: Game): void {
+    g.hx = START_X;
+    g.hy = START_Y;
+    g.hdir = D_LEFT;
+    g.hface = D_LEFT;
+    g.hmoving = false;
+    g.want = -1;
+    g.hacc = 0;
+    g.powerT = 0;
+    g.tailT = 0;
+    var i = 0;
+    while (i < NW) {
+        g.wacc[i] = 0;
+        g.scared[i] = 0;
+        g.wx[i] = 88 + (i - 1) * 20;
+        g.wy[i] = PEN_Y;
+        g.wstate[i] = W_PEN;
+        g.wdir[i] = D_UP;
+        g.wT[i] = i * 150;
+        i = i + 1;
+    }
+    # the chief starts outside the pen
+    g.wx[0] = EXIT_X;
+    g.wy[0] = EXIT_Y;
+    g.wstate[0] = W_ACTIVE;
+    g.wdir[0] = D_LEFT;
+    var k = 0;
+    while (k < MAX_POOP) {
+        g.pon[k] = 0;
+        g.puddle[k] = 0;
+        k = k + 1;
+    }
+    var t = 0;
+    while (t < TRAIL) {
+        g.trailX[t] = START_X / 8;
+        g.trailY[t] = START_Y / 8;
+        t = t + 1;
+    }
+    g.modeT = 0;
+    g.modeIdx = 0;
+    g.chase = false;
+    g.melonT = 0;
+    return;
+}
+
+safe func newLevel(edits g: Game): void {
+    mazeReset(edits: g);
+    g.melonsShown = 0;
+    placeActors(edits: g);
+    g.state = ST_READY;
+    g.stateT = 0;
+    return;
+}
+
+safe func newGame(edits g: Game): void {
+    g.score = 0;
+    g.lives = 3;
+    g.level = 1;
+    g.extraGiven = false;
+    newLevel(edits: g);
+    sfx(edits: g, SF_START, 70);
+    return;
+}
+
+# --- Hattie ----------------------------------------------------------------------------------------------------------
+
+func hippoSpeed(reads g: Game): int {
+    var s = 82 + (g.level - 1) * 2;
+    if (s > 92) { s = 92; }
+    if (g.powerT > 0) { s = s + 6; }
+    return s;
+}
+
+safe func eat(edits g: Game, tx: int, ty: int): void {
+    let c = cellOf(g, tx, ty);
+    if (c != C_DOT and c != C_MANGO) { return; }
+    g.maze[ty * MW + tx] = C_PATH;
+    g.dotsLeft = g.dotsLeft - 1;
+    g.dotsEaten = g.dotsEaten + 1;
+    if (c == C_DOT) {
+        addScore(edits: g, 10);
+        if (g.chompT == 0) {
+            if (g.chompAlt == 0) { sfx(edits: g, SF_CHOMP_A, 35); } else { sfx(edits: g, SF_CHOMP_B, 35); }
+            g.chompAlt = 1 - g.chompAlt;
+            g.chompT = 8;
+        }
+    } else {
+        addScore(edits: g, 50);
+        var pt = 480 - (g.level - 1) * 40;
+        if (pt < 200) { pt = 200; }
+        g.powerT = pt;
+        g.combo = 0;
+        sfx(edits: g, SF_MANGO, 70);
+        spark(edits: g, tx * 8 + 4, MY + ty * 8 + 4, rgb(255, 190, 40), 14, 0);
+        var i = 0;
+        while (i < NW) {
+            if (g.wstate[i] == W_ACTIVE) {
+                g.scared[i] = 1;
+                g.wdir[i] = opposite(g.wdir[i]);
+            }
+            i = i + 1;
+        }
+    }
+    if (g.dotsEaten == 70 or g.dotsEaten == 170) {
+        g.melonT = 540;
+        g.melonsShown = g.melonsShown + 1;
+    }
+    return;
+}
+
+safe func hippoStep(edits g: Game): void {
+    let atCentre = g.hx % 8 == 4 and g.hy % 8 == 4;
+    if (atCentre) {
+        let tx = g.hx / 8;
+        let ty = g.hy / 8;
+        eat(edits: g, tx, ty);
+        if (g.want >= 0 and walkable(g, tx + dxOf(g.want), ty + dyOf(g.want))) { g.hdir = g.want; }
+        if (not walkable(g, tx + dxOf(g.hdir), ty + dyOf(g.hdir))) {
+            g.hmoving = false;
+            return;
+        }
+    } else if (g.want >= 0 and g.want == opposite(g.hdir)) {
+        g.hdir = g.want;
+    }
+    g.hmoving = true;
+    g.hx = wrapX(g.hx + dxOf(g.hdir));
+    g.hy = g.hy + dyOf(g.hdir);
+    if (g.hdir == D_LEFT or g.hdir == D_RIGHT) { g.hface = g.hdir; }
+    return;
+}
+
+## Poop: fired behind her (the tail end) during poop power.
+safe func firePoop(edits g: Game): void {
+    if (g.powerT <= 0 or g.fireCool > 0) { return; }
+    var k = 0;
+    while (k < MAX_POOP) {
+        if (g.pon[k] == 0 and g.puddle[k] == 0) {
+            var d = opposite(g.hdir);
+            if (not g.hmoving) { d = opposite(g.hface); }
+            g.pon[k] = 1;
+            g.pdir[k] = d;
+            # from the middle of her tile, so it runs along the corridor
+            g.px[k] = (g.hx / 8) * 8 + 4;
+            g.py[k] = (g.hy / 8) * 8 + 4;
+            g.fireCool = 14;
+            g.tailT = 14;
+            sfx(edits: g, SF_POOP, 80);
+            return;
+        }
+        k = k + 1;
+    }
+    return;
+}
+
+safe func hitWarden(edits g: Game, i: int): void {
+    g.wstate[i] = W_RETURN;
+    g.scared[i] = 0;
+    var v = 200;
+    var c = 0;
+    while (c < g.combo and c < 3) {
+        v = v * 2;
+        c = c + 1;
+    }
+    g.combo = g.combo + 1;
+    addScore(edits: g, v);
+    popup(edits: g, g.wx[i] - 8, MY + g.wy[i] - 14, v);
+    spark(edits: g, g.wx[i], MY + g.wy[i], rgb(140, 95, 45), 16, 0);
+    sfx(edits: g, SF_BONK, 80);
+    return;
+}
+
+safe func poopStep(edits g: Game): void {
+    var k = 0;
+    while (k < MAX_POOP) {
+        if (g.puddle[k] > 0) { g.puddle[k] = g.puddle[k] - 1; }
+        var n = 0;
+        while (n < 3 and g.pon[k] != 0) {
+            if (g.px[k] % 8 == 4 and g.py[k] % 8 == 4) {
+                if (not walkable(g, g.px[k] / 8 + dxOf(g.pdir[k]), g.py[k] / 8 + dyOf(g.pdir[k]))) {
+                    g.pon[k] = 0;
+                    g.puddle[k] = 50;
+                }
+            }
+            if (g.pon[k] != 0) {
+                g.px[k] = wrapX(g.px[k] + dxOf(g.pdir[k]));
+                g.py[k] = g.py[k] + dyOf(g.pdir[k]);
+                var i = 0;
+                while (i < NW and g.pon[k] != 0) {
+                    if (g.wstate[i] == W_ACTIVE) {
+                        var dx = g.wx[i] - g.px[k];
+                        var dy = g.wy[i] - g.py[k];
+                        if (dx < 0) { dx = 0 - dx; }
+                        if (dy < 0) { dy = 0 - dy; }
+                        if (dx < 7 and dy < 7) {
+                            g.pon[k] = 0;
+                            g.puddle[k] = 50;
+                            hitWarden(edits: g, i);
+                        }
+                    }
+                    i = i + 1;
+                }
+            }
+            n = n + 1;
+        }
+        k = k + 1;
+    }
+    return;
+}
+
+# --- the wardens -----------------------------------------------------------------------------------------------------
+
+func wardenSpeed(reads g: Game, i: int): int {
+    if (g.wstate[i] == W_RETURN or g.wstate[i] == W_ENTER) { return 200; }
+    if (g.wstate[i] == W_PEN or g.wstate[i] == W_LEAVE) { return 50; }
+    if (g.scared[i] != 0) { return 48; }
+    # slow in the tunnel row's side passages
+    let ty = g.wy[i] / 8;
+    let tx = g.wx[i] / 8;
+    if (ty == 10 and (tx < 6 or tx > 21)) { return 45; }
+    var s = 72 + (g.level - 1) * 4;
+    if (s > 94) { s = 94; }
+    # the chief hurries when few dots are left
+    if (i == 0 and g.dotsLeft < 40) { s = s + 6; }
+    return s;
+}
+
+## The uneaten mango nearest Hattie, as ty * MW + tx, or -1.
+func nearestMango(reads g: Game): int {
+    var best = -1;
+    var bestD = 1000000;
+    let hx = g.hx / 8;
+    let hy = g.hy / 8;
+    var i = 0;
+    while (i < MW * MH) {
+        if (g.maze[i] == C_MANGO) {
+            let dx = i % MW - hx;
+            let dy = i / MW - hy;
+            let d = dx * dx + dy * dy;
+            if (d < bestD) {
+                bestD = d;
+                best = i;
+            }
+        }
+        i = i + 1;
+    }
+    return best;
+}
+
+## Warden i's target tile now, as ty * 1000 + tx (tx may be off the maze: (tx + 100) is stored).
+safe func targetOf(edits g: Game, i: int): int {
+    var tx = g.hx / 8;
+    var ty = g.hy / 8;
+    if (g.wstate[i] == W_RETURN) {
+        tx = EXIT_X / 8;
+        ty = EXIT_Y / 8;
+    } else if (g.scared[i] != 0) {
+        # run from her
+        tx = 2 * (g.wx[i] / 8) - tx;
+        ty = 2 * (g.wy[i] / 8) - ty;
+    } else if (not g.chase) {
+        # patrol: each to a home corner
+        if (i == 0) {
+            tx = 26;
+            ty = 0;
+        } else if (i == 1) {
+            tx = 1;
+            ty = 0;
+        } else if (i == 2) {
+            tx = 26;
+            ty = 27;
+        } else {
+            tx = 1;
+            ty = 27;
+        }
+    } else if (i == 1) {
+        # the tracker follows where she was about two seconds ago
+        tx = g.trailX[g.trailAt];
+        ty = g.trailY[g.trailAt];
+    } else if (i == 2) {
+        # the rookie wanders half the time
+        if (rnd(edits: g, 2) == 0) {
+            tx = rnd(edits: g, MW);
+            ty = rnd(edits: g, MH);
+        }
+    } else if (i == 3) {
+        # the guard keeps to the mango nearest her
+        let m = nearestMango(g);
+        if (m >= 0) {
+            tx = m % MW;
+            ty = m / MW;
+        }
+    }
+    return (ty + 100) * 1000 + (tx + 100);
+}
+
+safe func chooseDir(edits g: Game, i: int): void {
+    let tx = g.wx[i] / 8;
+    let ty = g.wy[i] / 8;
+    let tgt = targetOf(edits: g, i);
+    let gx = tgt % 1000 - 100;
+    let gy = tgt / 1000 - 100;
+    let back = opposite(g.wdir[i]);
+    var best = -1;
+    var bestD = 100000000;
+    var opts = 0;
+    var d = 0;
+    # tie order: up, left, down, right
+    while (d < 4) {
+        var dir = D_UP;
+        if (d == 1) { dir = D_LEFT; }
+        if (d == 2) { dir = D_DOWN; }
+        if (d == 3) { dir = D_RIGHT; }
+        if (dir != back and walkable(g, tx + dxOf(dir), ty + dyOf(dir))) {
+            opts = opts + 1;
+            let nx = tx + dxOf(dir) - gx;
+            let ny = ty + dyOf(dir) - gy;
+            var dd = nx * nx + ny * ny;
+            if (g.scared[i] != 0) { dd = rnd(edits: g, 1000); }
+            if (dd < bestD) {
+                bestD = dd;
+                best = dir;
+            }
+        }
+        d = d + 1;
+    }
+    if (best < 0) { best = back; }
+    g.wdir[i] = best;
+    return;
+}
+
+safe func wardenStep(edits g: Game, i: int): void {
+    let st = g.wstate[i];
+    if (st == W_PEN) {
+        # bob up and down until released
+        if (g.wy[i] <= PEN_Y - 3) { g.wdir[i] = D_DOWN; }
+        if (g.wy[i] >= PEN_Y + 3) { g.wdir[i] = D_UP; }
+        g.wy[i] = g.wy[i] + dyOf(g.wdir[i]);
+        return;
+    }
+    if (st == W_LEAVE) {
+        if (g.wx[i] < EXIT_X) {
+            g.wx[i] = g.wx[i] + 1;
+        } else if (g.wx[i] > EXIT_X) {
+            g.wx[i] = g.wx[i] - 1;
+        } else if (g.wy[i] > EXIT_Y) {
+            g.wy[i] = g.wy[i] - 1;
+        } else {
+            g.wstate[i] = W_ACTIVE;
+            g.wdir[i] = D_LEFT;
+            if (rnd(edits: g, 2) == 0) { g.wdir[i] = D_RIGHT; }
+        }
+        return;
+    }
+    if (st == W_ENTER) {
+        if (g.wy[i] < PEN_Y) {
+            g.wy[i] = g.wy[i] + 1;
+        } else {
+            g.wstate[i] = W_LEAVE;
+        }
+        return;
+    }
+    # active or returning: through the maze, choosing at each tile centre
+    if (g.wx[i] % 8 == 4 and g.wy[i] % 8 == 4) {
+        if (st == W_RETURN and g.wx[i] == EXIT_X and g.wy[i] == EXIT_Y) {
+            g.wstate[i] = W_ENTER;
+            return;
+        }
+        chooseDir(edits: g, i);
+    }
+    g.wx[i] = wrapX(g.wx[i] + dxOf(g.wdir[i]));
+    g.wy[i] = g.wy[i] + dyOf(g.wdir[i]);
+    return;
+}
+
+## Patrol and chase take turns: patrol 7 s, chase 20 s, patrol 7 s, chase 20 s, patrol 5 s, then chase for good.
+safe func modeTick(edits g: Game): void {
+    if (g.powerT > 0) { return; }
+    g.modeT = g.modeT + 1;
+    var len = 0;
+    if (g.modeIdx == 0 or g.modeIdx == 2) { len = 420; }
+    if (g.modeIdx == 1 or g.modeIdx == 3) { len = 1200; }
+    if (g.modeIdx == 4) { len = 300; }
+    if (g.modeIdx >= 5) { return; }
+    if (g.modeT >= len) {
+        g.modeT = 0;
+        g.modeIdx = g.modeIdx + 1;
+        g.chase = g.modeIdx % 2 == 1 or g.modeIdx >= 5;
+        var i = 0;
+        while (i < NW) {
+            if (g.wstate[i] == W_ACTIVE) { g.wdir[i] = opposite(g.wdir[i]); }
+            i = i + 1;
+        }
+    }
+    return;
+}
+
+# --- the play tick ---------------------------------------------------------------------------------------------------
+
+safe func caught(edits g: Game): void {
+    g.state = ST_DYING;
+    g.stateT = 0;
+    g.lives = g.lives - 1;
+    sfx(edits: g, SF_CAUGHT, 80);
+    return;
+}
+
+safe func updatePlay(edits g: Game): void {
+    if (g.chompT > 0) { g.chompT = g.chompT - 1; }
+    if (g.tailT > 0) { g.tailT = g.tailT - 1; }
+    if (g.fireCool > 0) { g.fireCool = g.fireCool - 1; }
+    if (g.popT > 0) { g.popT = g.popT - 1; }
+    if (g.powerT > 0) {
+        g.powerT = g.powerT - 1;
+        if (g.powerT == 0) {
+            var s = 0;
+            while (s < NW) {
+                g.scared[s] = 0;
+                s = s + 1;
+            }
+        }
+    }
+    if (g.firePressed) { firePoop(edits: g); }
+    g.firePressed = false;
+    # Hattie
+    g.hacc = g.hacc + hippoSpeed(g);
+    while (g.hacc >= 100) {
+        hippoStep(edits: g);
+        g.hacc = g.hacc - 100;
+    }
+    if (g.tick % 8 == 0) {
+        g.trailX[g.trailAt] = g.hx / 8;
+        g.trailY[g.trailAt] = g.hy / 8;
+        g.trailAt = (g.trailAt + 1) % TRAIL;
+    }
+    poopStep(edits: g);
+    modeTick(edits: g);
+    # the wardens: release from the pen, then move
+    var i = 0;
+    while (i < NW) {
+        if (g.wstate[i] == W_PEN) {
+            g.wT[i] = g.wT[i] - 1;
+            if (g.wT[i] <= 0) { g.wstate[i] = W_LEAVE; }
+        }
+        g.wacc[i] = g.wacc[i] + wardenSpeed(g, i);
+        while (g.wacc[i] >= 100) {
+            wardenStep(edits: g, i);
+            g.wacc[i] = g.wacc[i] - 100;
+        }
+        i = i + 1;
+    }
+    # touches
+    var j = 0;
+    while (j < NW) {
+        if (g.wstate[j] == W_ACTIVE) {
+            var dx = g.wx[j] - g.hx;
+            var dy = g.wy[j] - g.hy;
+            if (dx < 0) { dx = 0 - dx; }
+            if (dy < 0) { dy = 0 - dy; }
+            if (dx < 6 and dy < 6) {
+                if (g.scared[j] != 0) {
+                    # a scared warden backs off
+                    g.wdir[j] = opposite(g.wdir[j]);
+                } else {
+                    caught(edits: g);
+                    return;
+                }
+            }
+        }
+        j = j + 1;
+    }
+    # the melon
+    if (g.melonT > 0) {
+        g.melonT = g.melonT - 1;
+        var mx = g.hx - START_X;
+        var my = g.hy - START_Y;
+        if (mx < 0) { mx = 0 - mx; }
+        if (my < 0) { my = 0 - my; }
+        if (mx < 6 and my < 6) {
+            var v = 300 * g.level;
+            if (v > 2000) { v = 2000; }
+            addScore(edits: g, v);
+            popup(edits: g, START_X - 8, MY + START_Y - 14, v);
+            g.melonT = 0;
+            sfx(edits: g, SF_MELON, 70);
+        }
+    }
+    if (g.dotsLeft == 0) {
+        g.state = ST_DANCE;
+        g.stateT = 0;
+        sfx(edits: g, SF_DANCE, 75);
+    }
+    return;
+}
+
+safe func update(edits g: Game): void {
+    g.tick = g.tick + 1;
+    g.stateT = g.stateT + 1;
+    var k = 0;
+    while (k < MAX_PARTS) {
+        if (g.ql[k] > 0) {
+            g.qx[k] = g.qx[k] + g.qvx[k];
+            g.qy[k] = g.qy[k] + g.qvy[k];
+            if (g.qk[k] == 0) { g.qvy[k] = g.qvy[k] + 1; }
+            g.ql[k] = g.ql[k] - 1;
+        }
+        k = k + 1;
+    }
+    if (g.state == ST_TITLE) {
+        if (g.tick % 20 == 0) { spark(edits: g, 60 + rnd(edits: g, 100), 140, rgb(255, 120, 170), 1, 2); }
+        if (g.enter) { newGame(edits: g); }
+    } else if (g.state == ST_READY) {
+        if (g.stateT > 130) {
+            g.state = ST_PLAY;
+            g.stateT = 0;
+        }
+    } else if (g.state == ST_PLAY) {
+        if (not g.paused) { updatePlay(edits: g); }
+    } else if (g.state == ST_DYING) {
+        if (g.stateT > 150) {
+            if (g.lives <= 0) {
+                g.state = ST_OVER;
+                g.stateT = 0;
+            } else {
+                placeActors(edits: g);
+                g.state = ST_READY;
+                g.stateT = 0;
+            }
+        }
+    } else if (g.state == ST_DANCE) {
+        if (g.stateT % 10 == 0) {
+            var kind = 1;
+            if (rnd(edits: g, 3) == 0) { kind = 2; }
+            var c = rgb(255, 230, 120);
+            if (kind == 2) { c = rgb(255, 110, 160); }
+            spark(edits: g, 80 + rnd(edits: g, 64), MY + 92, c, 1, kind);
+        }
+        if (g.stateT > 300) {
+            g.level = g.level + 1;
+            newLevel(edits: g);
+        }
+    } else if (g.state == ST_OVER) {
+        if (g.enter and g.stateT > 60) {
+            g.state = ST_TITLE;
+            g.stateT = 0;
+        }
+    }
+    g.enter = false;
+    return;
+}
+
+# --- drawing ---------------------------------------------------------------------------------------------------------
+
+safe func drawNote(edits g: Game, x: int, y: int, c: int, kind: int): void {
+    if (kind == 1) {
+        fill(edits: g.scr, x, y + 3, 3, 2, c);
+        fill(edits: g.scr, x + 2, y - 2, 1, 5, c);
+        fill(edits: g.scr, x + 3, y - 2, 2, 1, c);
+    } else {
+        fill(edits: g.scr, x, y, 2, 2, c);
+        fill(edits: g.scr, x + 3, y, 2, 2, c);
+        fill(edits: g.scr, x, y + 1, 5, 2, c);
+        fill(edits: g.scr, x + 1, y + 3, 3, 1, c);
+        put(edits: g.scr, x + 2, y + 4, c);
+    }
+    return;
+}
+
+safe func drawMelon(edits g: Game, cx: int, cy: int): void {
+    disc(edits: g.scr, cx, cy, 5, rgb(40, 150, 50));
+    disc(edits: g.scr, cx, cy, 4, rgb(120, 220, 90));
+    disc(edits: g.scr, cx, cy, 3, rgb(240, 70, 80));
+    put(edits: g.scr, cx - 1, cy, rgb(20, 10, 10));
+    put(edits: g.scr, cx + 1, cy + 1, rgb(20, 10, 10));
+    put(edits: g.scr, cx, cy - 2, rgb(20, 10, 10));
+    return;
+}
+
+safe func drawHud(edits g: Game): void {
+    let soft = rgb(160, 210, 150);
+    let white = rgb(240, 245, 230);
+    text(edits: g.scr, "SCORE", 4, 4, soft, 1);
+    text(edits: g.scr, pad(g.score, 6), 40, 4, white, 1);
+    text(edits: g.scr, "HI", 140, 4, soft, 1);
+    text(edits: g.scr, pad(g.hi, 6), 158, 4, white, 1);
+    var i = 0;
+    while (i < g.lives - 1 and i < 5) {
+        drawSp(edits: g, SP_HIPPO, 12 + i * 18, GH - 10, false, 0, 0, 1, 12);
+        i = i + 1;
+    }
+    text(edits: g.scr, "STAGE " + g.level.to_string(), 166, GH - 13, soft, 1);
+    if (g.powerT > 0) {
+        let w = (g.powerT * 60) / 480;
+        fill(edits: g.scr, 100, GH - 12, 60, 4, rgb(60, 40, 20));
+        fill(edits: g.scr, 100, GH - 12, w, 4, rgb(255, 190, 40));
+        text(edits: g.scr, "POOP!", 104, GH - 20, rgb(255, 190, 40), 1);
+    }
+    return;
+}
+
+safe func drawTitle(edits g: Game): void {
+    textC(edits: g.scr, "HIPPOS", 30, rgb(255, 150, 190), 3);
+    textC(edits: g.scr, "GONE WILD", 56, rgb(255, 225, 60), 2);
+    textC(edits: g.scr, "A LOUP GAME", 76, rgb(160, 210, 150), 1);
+    var pose = SP_DANCE_A;
+    if ((g.tick / 15) % 2 == 1) { pose = SP_DANCE_B; }
+    drawSp(edits: g, pose, 112, 112 - ((g.tick / 15) % 2) * 3, false, 0, 0, 2, 12);
+    text(edits: g.scr, "HATTIE", 94, 132, rgb(255, 150, 190), 1);
+    var i = 0;
+    while (i < NW) {
+        let y = 150 + i * 14;
+        var frame = SP_WARDEN_A;
+        if (((g.tick / 12) + i) % 2 == 1) { frame = SP_WARDEN_B; }
+        drawSp(edits: g, frame, 60, y + 4, false, shirtOf(i), 0, 1, 12);
+        text(edits: g.scr, nameOf(i), 76, y, shirtOf(i), 1);
+        i = i + 1;
+    }
+    text(edits: g.scr, "GAME WARDENS", 128, 171, rgb(200, 200, 180), 1);
+    disc(edits: g.scr, 54, 212, 4, rgb(255, 190, 40));
+    text(edits: g.scr, "MANGO = POOP POWER!", 62, 209, rgb(255, 190, 40), 1);
+    text(edits: g.scr, "SPACE FIRES FROM HER TAIL", 38, 220, rgb(200, 200, 180), 1);
+    if ((g.tick / 30) % 2 == 0) { textC(edits: g.scr, "PRESS ENTER", 234, rgb(255, 255, 255), 1); }
+    textC(edits: g.scr, "ARROWS MOVE  P PAUSE  ESC QUIT", 246, rgb(130, 160, 120), 1);
+    return;
+}
+
+safe func drawParticles(edits g: Game): void {
+    var p = 0;
+    while (p < MAX_PARTS) {
+        if (g.ql[p] > 0) {
+            var c = g.qc[p];
+            if (g.ql[p] < 12) { c = dim(c, (g.ql[p] * 100) / 12); }
+            if (g.qk[p] == 0) { put(edits: g.scr, g.qx[p] / 16, g.qy[p] / 16, c); }
+            else { drawNote(edits: g, g.qx[p] / 16, g.qy[p] / 16, c, g.qk[p]); }
+        }
+        p = p + 1;
+    }
+    return;
+}
+
+safe func draw(edits g: Game): void {
+    let flash = g.state == ST_DANCE and (g.stateT / 12) % 2 == 1;
+    var i = 0;
+    while (i < GPIX) {
+        if (flash) { g.scr.fb[i] = g.bgFlash[i]; } else { g.scr.fb[i] = g.bg[i]; }
+        i = i + 1;
+    }
+    if (g.state == ST_TITLE) {
+        i = 0;
+        while (i < GPIX) {
+            g.scr.fb[i] = dim(g.scr.fb[i], 35);
+            i = i + 1;
+        }
+        drawParticles(edits: g);
+        drawTitle(edits: g);
+        return;
+    }
+    # dots and mangos
+    var ty = 0;
+    while (ty < MH) {
+        var tx = 0;
+        while (tx < MW) {
+            let c = g.maze[ty * MW + tx];
+            if (c == C_DOT) { fill(edits: g.scr, tx * 8 + 3, MY + ty * 8 + 3, 2, 2, rgb(255, 225, 170)); }
+            if (c == C_MANGO and (g.tick / 10) % 4 != 0) {
+                disc(edits: g.scr, tx * 8 + 4, MY + ty * 8 + 4, 3, rgb(255, 190, 40));
+                put(edits: g.scr, tx * 8 + 5, MY + ty * 8, rgb(80, 200, 70));
+                put(edits: g.scr, tx * 8 + 6, MY + ty * 8, rgb(80, 200, 70));
+            }
+            tx = tx + 1;
+        }
+        ty = ty + 1;
+    }
+    if (g.melonT > 0 and (g.melonT > 120 or (g.melonT / 6) % 2 == 0)) { drawMelon(edits: g, START_X, MY + START_Y); }
+    # poop and puddles
+    var k = 0;
+    while (k < MAX_POOP) {
+        if (g.pon[k] != 0) {
+            disc(edits: g.scr, g.px[k], MY + g.py[k], 2, rgb(120, 80, 35));
+            put(edits: g.scr, g.px[k] - 1, MY + g.py[k] - 1, rgb(170, 120, 60));
+        }
+        if (g.puddle[k] > 0) {
+            fill(edits: g.scr, g.px[k] - 3, MY + g.py[k] + 1, 7, 2, rgb(100, 70, 30));
+            fill(edits: g.scr, g.px[k] - 1, MY + g.py[k], 3, 1, rgb(100, 70, 30));
+        }
+        k = k + 1;
+    }
+    # the wardens
+    let showWardens = g.state != ST_DANCE and not (g.state == ST_DYING and g.stateT > 40);
+    if (showWardens) {
+        var w = 0;
+        while (w < NW) {
+            var frame = SP_WARDEN_A;
+            if ((g.tick / 8 + w) % 2 == 1) { frame = SP_WARDEN_B; }
+            var mode = 0;
+            if (g.scared[w] != 0) {
+                mode = 1;
+                if (g.powerT < 120 and (g.tick / 8) % 2 == 0) { mode = 0; }
+            }
+            if (g.wstate[w] == W_RETURN or g.wstate[w] == W_ENTER) { mode = 2; }
+            drawSp(edits: g, frame, g.wx[w], MY + g.wy[w], g.wdir[w] == D_LEFT, shirtOf(w), mode, 1, 12);
+            if (mode == 2) {
+                # dizzy stars over a slipped warden
+                let a = (g.tick / 4) % 4;
+                put(edits: g.scr, g.wx[w] - 4 + a * 2, MY + g.wy[w] - 9, rgb(255, 240, 120));
+                put(edits: g.scr, g.wx[w] + 4 - a * 2, MY + g.wy[w] - 10, rgb(255, 240, 120));
+            }
+            w = w + 1;
+        }
+    }
+    # Hattie
+    if (g.state == ST_DANCE) {
+        var pose = SP_DANCE_A;
+        if ((g.stateT / 15) % 2 == 1) { pose = SP_DANCE_B; }
+        let hop = ((g.stateT / 15) % 2) * 4;
+        let flip = (g.stateT / 30) % 2 == 1;
+        drawSp(edits: g, pose, 112, MY + 88 - hop, flip, 0, 0, 2, 12);
+        textC(edits: g.scr, "STAGE CLEAR!", MY + 112, rgb(255, 225, 60), 1);
+    } else if (g.state == ST_DYING) {
+        # she spins, then sinks out of sight
+        let flipD = (g.stateT / 6) % 2 == 1;
+        var shown = 12;
+        if (g.stateT > 50) { shown = 12 - (g.stateT - 50) / 6; }
+        if (shown > 0) { drawSp(edits: g, SP_HIPPO_OPEN, g.hx, MY + g.hy, flipD, 0, 0, 1, shown); }
+    } else {
+        var id = SP_HIPPO;
+        let open = g.hmoving and (g.tick / 5) % 2 == 1;
+        if (open) { id = SP_HIPPO_OPEN; }
+        if (g.tailT > 0) {
+            id = SP_HIPPO_TAIL;
+            if (open) { id = SP_HIPPO_TAIL_OPEN; }
+        }
+        drawSp(edits: g, id, g.hx, MY + g.hy, g.hface == D_LEFT, 0, 0, 1, 12);
+    }
+    drawParticles(edits: g);
+    if (g.popT > 0) { text(edits: g.scr, g.popV.to_string(), g.popX, g.popY, rgb(255, 240, 160), 1); }
+    drawHud(edits: g);
+    if (g.state == ST_READY) { textC(edits: g.scr, "READY!", MY + 101, rgb(255, 225, 60), 1); }
+    if (g.paused) { textC(edits: g.scr, "PAUSED", MY + 101, rgb(255, 255, 255), 1); }
+    if (g.state == ST_OVER) {
+        fill(edits: g.scr, 40, MY + 96, GW - 80, 44, rgb(10, 20, 10));
+        textC(edits: g.scr, "GAME OVER", MY + 102, rgb(255, 110, 90), 2);
+        if (g.stateT > 60) { textC(edits: g.scr, "PRESS ENTER", MY + 126, rgb(240, 245, 230), 1); }
+    }
+    return;
+}
+
+# --- the frame client ------------------------------------------------------------------------------------------------
+
+safe func dirKey(k: int): int {
+    if (k == KEY_RIGHT or k == 68) { return D_RIGHT; }
+    if (k == KEY_LEFT or k == 65) { return D_LEFT; }
+    if (k == KEY_UP or k == 87) { return D_UP; }
+    if (k == KEY_DOWN or k == 83) { return D_DOWN; }
+    return -1;
+}
+
+safe func onKey(edits g: Game, k: int, down: bool, rep: bool): void {
+    let d = dirKey(k);
+    if (d >= 0) {
+        if (down) {
+            g.held[d] = 1;
+            g.want = d;
+        } else {
+            g.held[d] = 0;
+            # back to a direction still held, if any
+            if (g.want == d) {
+                g.want = -1;
+                var j = 0;
+                while (j < 4) {
+                    if (g.held[j] != 0) { g.want = j; }
+                    j = j + 1;
+                }
+            }
+        }
+    }
+    if (down and not rep) {
+        if (k == KEY_SPACE) { g.firePressed = true; }
+        if (k == KEY_ENTER) { g.enter = true; }
+        if (k == 80 and g.state == ST_PLAY) { g.paused = not g.paused; }
+        if (k == KEY_ESCAPE) { g.quit = true; }
+    }
+    return;
+}
+
+safe func gameFrame(edits g: Game, reads fi: FrameInputs, now: int): Result[DamageSet, UiError] {
+    var i = 0;
+    while (i < inputCount(fi)) {
+        let e = inputEvent(fi, inputRecord(fi, i));
+        match e {
+            InputEvent.KeyDown(k, m, r) => { onKey(edits: g, k, true, r); }
+            InputEvent.KeyUp(k, m) => { onKey(edits: g, k, false, false); }
+            _ => {}
+        }
+        match g_sink {
+            Some(sk) => { sinkInput(edits: sk, e); }
+            None => {}
+        }
+        i = i + 1;
+    }
+    if (g.t0 < 0) { g.t0 = now; }
+    let due = (now - g.t0) / TICK_NS;
+    var n = due - g.ticksRun;
+    if (n > 4) {
+        g.ticksRun = due - 4;
+        n = 4;
+    }
+    while (n > 0) {
+        update(edits: g);
+        mixerRenderTick(edits: g.mix, g.dummy, g.audioT);
+        g.audioT = g.audioT + 1;
+        g.ticksRun = g.ticksRun + 1;
+        n = n - 1;
+    }
+    draw(edits: g);
+    match g_sink {
+        Some(sk) => { sinkFrame(edits: sk, g.mix); }
+        None => {}
+    }
+    match g_sys {
+        Some(s) => { blit(s, g.scr); }
+        None => {}
+    }
+    if (g.quit and not g_quitAsked) {
+        g_quitAsked = true;
+        winRequestClose();
+    }
+    let d = fullDamage();
+    return Ok(d);
+}
+
+safe func clientFrame(reads fi: FrameInputs, now: int): Result[DamageSet, UiError] {
+    var r: Result[DamageSet, UiError] = Err(UiError.Stale);
+    match g_game {
+        Some(g) => { r = gameFrame(edits: g, fi, now); }
+        None => {}
+    }
+    return r;
+}
+
+safe func main() {
+    match winAcquire() {
+        Ok(s) => {
+            g_sys = Some(s);
+            match winOpen(s, WinConfig(width = GW * 3, height = GH * 3, title = "Hippos Gone Wild - a Loup game")) {
+                Ok(v) => {}
+                Err(e) => {
+                    println("could not open the window");
+                    exit(1);
+                }
+            }
+        }
+        Err(e) => {
+            println("no Win32 host (needs the ui, ui.desktop grant)");
+            exit(1);
+        }
+    }
+    unique let g = Game();
+    fontInit(edits: g.scr);
+    spritesInit(edits: g);
+    var nw: fn(): int = func(): int { return 0; };
+    match g_sys {
+        Some(s) => { nw = s.now; }
+        None => {}
+    }
+    g.rng = rngStream(nw() % 1000003, 0, 0);
+    mazeReset(edits: g);
+    backdropInit(edits: g);
+    g.mix = mixerNew(MIX_RATE, TICK_NS).unwrap();
+    soundsInit(edits: g);
+    let b = winBackend();
+    let sk = AudioSink();
+    sinkStart(edits: sk, b.audio, b.ctx, MIX_RATE, TICK_NS);
+    g_sink = Some(sk);
+    g_game = Some(g);
+    unique var lp = WinLoop();
+    lp.client = Some(FrameClient(frame = clientFrame, withUi = false));
+    # until the window is closed (the title bar, or Esc through winRequestClose)
+    let back = winRun(takes: lp, 2000000000, true, -1);
+    lp = back;
+    match winRunResult(lp) {
+        Ok(v) => {}
+        Err(e) => { println("the frame loop failed"); }
+    }
+    match g_sink {
+        Some(sk2) => { sinkStop(edits: sk2); }
+        None => {}
+    }
+    winClose();
+    match g_game {
+        Some(gg) => { println("Hippos Gone Wild closed. High score " + gg.hi.to_string()); }
+        None => {}
+    }
+}

@@ -1,0 +1,345 @@
+@mode(host.native)
+
+# arcade — the game's screen and sound: a 224 × 256 software framebuffer
+# with a 5 × 7 font, scaled by a whole factor (centred, black borders) into the Win32 backend's window canvas, and the
+# small synthesiser that makes the game's sound effects as loup.game.audio sounds played through the mixer.
+
+from loup.ui.fixed import (DeviceRect);
+from loup.ui.core.frame import (DamageSet, damageNone, damageAdd, damageFinish);
+from loup.ui.paint.tile import (Tile);
+from loup.ui.backend.win32.sys import (Sys);
+from loup.ui.backend.win32.backend import (winCanvas);
+from loup.game.audio.mixer import (Mixer, mixerQueue);
+from loup.game.audio.sound import (soundAlloc, soundPut, handleIndex);
+from loup.game.audio.cue import (Cue, OP_PLAY);
+from loup.game.audio.pcm import (ONE_Q32);
+
+pub const GW: int = 224;
+pub const GH: int = 256;
+pub const GPIX: int = 57344;
+pub const TICK_NS: int = 16666667;
+pub const MIX_RATE: int = 48000;
+
+## The framebuffer (0xAARRGGBB words, row-major) and the font (128 chars × 35 cells, 1 = ink).
+pub unique class Screen {
+    pub var fb: buffer[int, 57344];
+    pub var font: buffer[int, 4480];
+}
+
+pub func rgb(r: int, g: int, b: int): int {
+    return 4278190080 + r * 65536 + g * 256 + b;
+}
+
+## Colour c scaled by pct / 100 (each channel).
+pub func dim(c: int, pct: int): int {
+    let v = c - 4278190080;
+    let r = v / 65536;
+    let g = (v / 256) % 256;
+    let b = v % 256;
+    return rgb((r * pct) / 100, (g * pct) / 100, (b * pct) / 100);
+}
+
+pub safe func put(edits s: Screen, x: int, y: int, c: int): void {
+    if (x >= 0 and y >= 0 and x < GW and y < GH) { s.fb[y * GW + x] = c; }
+    return;
+}
+
+pub safe func fill(edits s: Screen, x: int, y: int, w: int, h: int, c: int): void {
+    var yy = y;
+    while (yy < y + h) {
+        if (yy >= 0 and yy < GH) {
+            var xx = x;
+            if (xx < 0) { xx = 0; }
+            var xe = x + w;
+            if (xe > GW) { xe = GW; }
+            while (xx < xe) {
+                s.fb[yy * GW + xx] = c;
+                xx = xx + 1;
+            }
+        }
+        yy = yy + 1;
+    }
+    return;
+}
+
+pub safe func clear(edits s: Screen, c: int): void {
+    var i = 0;
+    while (i < GPIX) {
+        s.fb[i] = c;
+        i = i + 1;
+    }
+    return;
+}
+
+## A filled disc.
+pub safe func disc(edits s: Screen, cx: int, cy: int, r: int, c: int): void {
+    var dy = 0 - r;
+    while (dy <= r) {
+        var dx = 0 - r;
+        while (dx <= r) {
+            if (dx * dx + dy * dy <= r * r + r) { put(edits: s, cx + dx, cy + dy, c); }
+            dx = dx + 1;
+        }
+        dy = dy + 1;
+    }
+    return;
+}
+
+# --- the font --------------------------------------------------------------------------------------------------------
+
+safe func glyphRow(edits s: Screen, c: int, r: int, row: string): void {
+    var x = 0;
+    while (x < 5 and x < row.length()) {
+        if (row.byteAt(x) == 35) { s.font[c * 35 + r * 5 + x] = 1; }
+        x = x + 1;
+    }
+    return;
+}
+
+safe func gl(edits s: Screen, ch: string, r0: string, r1: string, r2: string, r3: string, r4: string, r5: string,
+        r6: string): void {
+    let c = ch.byteAt(0);
+    glyphRow(edits: s, c, 0, r0);
+    glyphRow(edits: s, c, 1, r1);
+    glyphRow(edits: s, c, 2, r2);
+    glyphRow(edits: s, c, 3, r3);
+    glyphRow(edits: s, c, 4, r4);
+    glyphRow(edits: s, c, 5, r5);
+    glyphRow(edits: s, c, 6, r6);
+    return;
+}
+
+pub safe func fontInit(edits s: Screen): void {
+    gl(edits: s, "A", ".###.", "#...#", "#...#", "#####", "#...#", "#...#", "#...#");
+    gl(edits: s, "B", "####.", "#...#", "#...#", "####.", "#...#", "#...#", "####.");
+    gl(edits: s, "C", ".###.", "#...#", "#....", "#....", "#....", "#...#", ".###.");
+    gl(edits: s, "D", "####.", "#...#", "#...#", "#...#", "#...#", "#...#", "####.");
+    gl(edits: s, "E", "#####", "#....", "#....", "####.", "#....", "#....", "#####");
+    gl(edits: s, "F", "#####", "#....", "#....", "####.", "#....", "#....", "#....");
+    gl(edits: s, "G", ".###.", "#...#", "#....", "#.###", "#...#", "#...#", ".####");
+    gl(edits: s, "H", "#...#", "#...#", "#...#", "#####", "#...#", "#...#", "#...#");
+    gl(edits: s, "I", ".###.", "..#..", "..#..", "..#..", "..#..", "..#..", ".###.");
+    gl(edits: s, "J", "..###", "...#.", "...#.", "...#.", "#..#.", "#..#.", ".##..");
+    gl(edits: s, "K", "#...#", "#..#.", "#.#..", "##...", "#.#..", "#..#.", "#...#");
+    gl(edits: s, "L", "#....", "#....", "#....", "#....", "#....", "#....", "#####");
+    gl(edits: s, "M", "#...#", "##.##", "#.#.#", "#.#.#", "#...#", "#...#", "#...#");
+    gl(edits: s, "N", "#...#", "##..#", "#.#.#", "#..##", "#...#", "#...#", "#...#");
+    gl(edits: s, "O", ".###.", "#...#", "#...#", "#...#", "#...#", "#...#", ".###.");
+    gl(edits: s, "P", "####.", "#...#", "#...#", "####.", "#....", "#....", "#....");
+    gl(edits: s, "Q", ".###.", "#...#", "#...#", "#...#", "#.#.#", "#..#.", ".##.#");
+    gl(edits: s, "R", "####.", "#...#", "#...#", "####.", "#.#..", "#..#.", "#...#");
+    gl(edits: s, "S", ".####", "#....", "#....", ".###.", "....#", "....#", "####.");
+    gl(edits: s, "T", "#####", "..#..", "..#..", "..#..", "..#..", "..#..", "..#..");
+    gl(edits: s, "U", "#...#", "#...#", "#...#", "#...#", "#...#", "#...#", ".###.");
+    gl(edits: s, "V", "#...#", "#...#", "#...#", "#...#", "#...#", ".#.#.", "..#..");
+    gl(edits: s, "W", "#...#", "#...#", "#...#", "#.#.#", "#.#.#", "#.#.#", ".#.#.");
+    gl(edits: s, "X", "#...#", "#...#", ".#.#.", "..#..", ".#.#.", "#...#", "#...#");
+    gl(edits: s, "Y", "#...#", "#...#", ".#.#.", "..#..", "..#..", "..#..", "..#..");
+    gl(edits: s, "Z", "#####", "....#", "...#.", "..#..", ".#...", "#....", "#####");
+    gl(edits: s, "0", ".###.", "#...#", "#..##", "#.#.#", "##..#", "#...#", ".###.");
+    gl(edits: s, "1", "..#..", ".##..", "..#..", "..#..", "..#..", "..#..", ".###.");
+    gl(edits: s, "2", ".###.", "#...#", "....#", "...#.", "..#..", ".#...", "#####");
+    gl(edits: s, "3", "####.", "....#", "....#", ".###.", "....#", "....#", "####.");
+    gl(edits: s, "4", "...#.", "..##.", ".#.#.", "#..#.", "#####", "...#.", "...#.");
+    gl(edits: s, "5", "#####", "#....", "####.", "....#", "....#", "#...#", ".###.");
+    gl(edits: s, "6", ".###.", "#....", "#....", "####.", "#...#", "#...#", ".###.");
+    gl(edits: s, "7", "#####", "....#", "...#.", "..#..", ".#...", ".#...", ".#...");
+    gl(edits: s, "8", ".###.", "#...#", "#...#", ".###.", "#...#", "#...#", ".###.");
+    gl(edits: s, "9", ".###.", "#...#", "#...#", ".####", "....#", "....#", ".###.");
+    gl(edits: s, "=", ".....", ".....", "#####", ".....", "#####", ".....", ".....");
+    gl(edits: s, "-", ".....", ".....", ".....", "#####", ".....", ".....", ".....");
+    gl(edits: s, ":", ".....", "..#..", "..#..", ".....", "..#..", "..#..", ".....");
+    gl(edits: s, ".", ".....", ".....", ".....", ".....", ".....", ".##..", ".##..");
+    gl(edits: s, "!", "..#..", "..#..", "..#..", "..#..", "..#..", ".....", "..#..");
+    gl(edits: s, "/", "....#", "....#", "...#.", "..#..", ".#...", "#....", "#....");
+    gl(edits: s, "+", ".....", "..#..", "..#..", "#####", "..#..", "..#..", ".....");
+    gl(edits: s, "?", ".###.", "#...#", "....#", "...#.", "..#..", ".....", "..#..");
+    gl(edits: s, "'", "..#..", "..#..", ".#...", ".....", ".....", ".....", ".....");
+    return;
+}
+
+## Text at (x, y), each cell `sc` px; lower case prints as upper case.
+pub safe func text(edits s: Screen, str: string, x: int, y: int, c: int, sc: int): void {
+    var i = 0;
+    var cx = x;
+    while (i < str.length()) {
+        var ch = str.byteAt(i);
+        if (ch >= 97 and ch <= 122) { ch = ch - 32; }
+        if (ch > 32 and ch < 128) {
+            var r = 0;
+            while (r < 7) {
+                var k = 0;
+                while (k < 5) {
+                    if (s.font[ch * 35 + r * 5 + k] != 0) { fill(edits: s, cx + k * sc, y + r * sc, sc, sc, c); }
+                    k = k + 1;
+                }
+                r = r + 1;
+            }
+        }
+        cx = cx + 6 * sc;
+        i = i + 1;
+    }
+    return;
+}
+
+## Text centred across the screen.
+pub safe func textC(edits s: Screen, str: string, y: int, c: int, sc: int): void {
+    let w = str.length() * 6 * sc - sc;
+    text(edits: s, str, (GW - w) / 2, y, c, sc);
+    return;
+}
+
+## n as decimal, zero-padded to `w` digits.
+pub func pad(n: int, w: int): string {
+    var t = n.to_string();
+    while (t.length() < w) { t = "0" + t; }
+    return t;
+}
+
+# --- to the window ----------------------------------------------------------------------------------------------------
+
+## The framebuffer into the window's canvas: the largest whole scale that fits, centred, the rest black.
+pub safe func blit(sys: Sys, reads s: Screen): void {
+    let cw = winCanvas(0);
+    let ch = winCanvas(1);
+    if (cw <= 0 or ch <= 0) { return; }
+    var sc = cw / GW;
+    let sv = ch / GH;
+    if (sv < sc) { sc = sv; }
+    if (sc < 1) { sc = 1; }
+    var w = cw;
+    if (w > 4096) { w = 4096; }
+    var ox = (cw - GW * sc) / 2;
+    if (ox < 0) { ox = 0; }
+    var oy = (ch - GH * sc) / 2;
+    if (oy < 0) { oy = 0; }
+    let st = sys.canvasStore;
+    unique let t = Tile();
+    let black = rgb(0, 0, 0);
+    var x = 0;
+    while (x < w) {
+        t.px[x] = black;
+        x = x + 1;
+    }
+    var y = 0;
+    while (y < oy and y < ch) {
+        st(y, 0, t, 0, w);
+        y = y + 1;
+    }
+    y = oy + GH * sc;
+    while (y < ch) {
+        st(y, 0, t, 0, w);
+        y = y + 1;
+    }
+    var gy = 0;
+    while (gy < GH) {
+        let base = gy * GW;
+        var gx = 0;
+        var dx = ox;
+        while (gx < GW and dx < w) {
+            let c = s.fb[base + gx];
+            var k = 0;
+            while (k < sc and dx < w) {
+                t.px[dx] = c;
+                dx = dx + 1;
+                k = k + 1;
+            }
+            gx = gx + 1;
+        }
+        var k2 = 0;
+        while (k2 < sc) {
+            let row = oy + gy * sc + k2;
+            if (row < ch) { st(row, 0, t, 0, w); }
+            k2 = k2 + 1;
+        }
+        gy = gy + 1;
+    }
+    return;
+}
+
+## The whole canvas as the frame's damage.
+pub func fullDamage(): DamageSet {
+    var d = damageNone();
+    let r = DeviceRect.of(0, 0, winCanvas(0), winCanvas(1));
+    damageAdd(edits: d, r, r);
+    damageFinish(edits: d);
+    return d;
+}
+
+# --- sound effects (48 kHz mono sounds in the mixer's bank) -----------------------------------------------------------
+
+## A tone sweeping f0 → f1 Hz over `frames`, decaying linearly; wave 0 square, 1 triangle.
+pub safe func sndTone(edits m: Mixer, frames: int, f0: int, f1: int, amp: int, wave: int): int {
+    let h = soundAlloc(edits: m.bank, frames, 1, MIX_RATE).unwrap();
+    let slot = handleIndex(h);
+    var ph = 0;
+    var k = 0;
+    while (k < frames) {
+        let f = f0 + ((f1 - f0) * k) / frames;
+        ph = (ph + f) % MIX_RATE;
+        var v = 0;
+        if (wave == 0) {
+            if (ph < MIX_RATE / 2) { v = amp; } else { v = 0 - amp; }
+        } else {
+            if (ph < MIX_RATE / 2) { v = (0 - amp) + (4 * amp * ph) / MIX_RATE; }
+            else { v = amp - (4 * amp * (ph - MIX_RATE / 2)) / MIX_RATE; }
+        }
+        let env = ((frames - k) * 1000) / frames;
+        soundPut(edits: m.bank, slot, k, 0, (v * env) / 1000);
+        k = k + 1;
+    }
+    return h;
+}
+
+## Filtered noise decaying over `frames`; the filter opens from `s0` to `s1` (1 bright … 32 dull).
+pub safe func sndNoise(edits m: Mixer, frames: int, amp: int, s0: int, s1: int): int {
+    let h = soundAlloc(edits: m.bank, frames, 1, MIX_RATE).unwrap();
+    let slot = handleIndex(h);
+    var r = 12345;
+    var y = 0;
+    var k = 0;
+    while (k < frames) {
+        r = (r * 1103515245 + 12345) % 2147483648;
+        let n = ((r / 65536) % 65536) - 32768;
+        let sm = s0 + ((s1 - s0) * k) / frames;
+        y = y + (n - y) / sm;
+        let env = ((frames - k) * 1000) / frames;
+        soundPut(edits: m.bank, slot, k, 0, (((y * amp) / 32768) * env) / 1000);
+        k = k + 1;
+    }
+    return h;
+}
+
+## A run of square-wave notes (Hz; 0 rests), each `noteFrames` long with its own short decay.
+pub safe func sndNotes(edits m: Mixer, notes: list[int], noteFrames: int, amp: int): int {
+    let frames = notes.length() * noteFrames;
+    let h = soundAlloc(edits: m.bank, frames, 1, MIX_RATE).unwrap();
+    let slot = handleIndex(h);
+    var ph = 0;
+    var k = 0;
+    while (k < frames) {
+        let f = notes[k / noteFrames];
+        let j = k % noteFrames;
+        var v = 0;
+        if (f > 0) {
+            ph = (ph + f) % MIX_RATE;
+            if (ph < MIX_RATE / 2) { v = amp; } else { v = 0 - amp; }
+            v = (v * (noteFrames - j)) / noteFrames;
+        }
+        soundPut(edits: m.bank, slot, k, 0, v);
+        k = k + 1;
+    }
+    return h;
+}
+
+## Plays sound `h` at the mixer's tick `tick` (gain in percent, centred).
+pub safe func play(edits m: Mixer, tick: int, seq: int, h: int, gainPct: int): void {
+    let c = Cue(tick = tick, system = 0, seq = seq, op = OP_PLAY, sound = h, bus = 0, gain = (ONE_Q32 / 100) * gainPct,
+        pan = 0, emitter = -1, emitterGen = 0, priority = 0, flags = 0, tag = 0, param = 0, value = 0,
+        pitch = ONE_Q32);
+    match mixerQueue(edits: m, c) {
+        Ok(v) => {}
+        Err(e) => {}
+    }
+    return;
+}
