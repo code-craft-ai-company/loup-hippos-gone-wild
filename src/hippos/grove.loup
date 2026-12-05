@@ -1,39 +1,965 @@
 @mode(host.native)
 
-# grove — bonus game B_GROVE (see bonus.loup). A STUB until the real game lands: Space wins, Down loses.
+# grove — bonus game B_GROVE (see bonus.loup): MANGO GROVE, a segmented-creature shooter seen from above.
+#
+# The floor of a mango grove: grass scattered with fallen tree stumps (2 x 2 cells on an 8 px grid). A striped
+# green-and-yellow caterpillar winds down from the top: it crawls sideways, and when it meets a stump or the edge it
+# drops a row and turns back; once in the bottom zone it keeps winding up and down inside it. Hattie roams the bottom
+# zone (arrows) and spits mango pits straight up (Space; holding it auto-fires, one pit in the air at a time). A hit
+# segment becomes a new stump and splits the caterpillar there: the segment behind it becomes a new head. Stumps take
+# 3 hits. Now and then a beetle scuttles diagonally across her zone (300). She has 3 hearts; a segment or the beetle
+# costs one (the creatures are pushed back up and she blinks safe a moment). Win: every segment splatted (10 a body
+# segment, 100 a head). Lose: no hearts left. Each level the caterpillar is longer and faster.
 
-from hippos.arcade import (Screen, GW, GH, rgb, fill, clear, textC);
-from hippos.bonus import (Pad, Fx, fxPush, BONUS_RUN, BONUS_WON, BONUS_LOST, P_DOWN, BX_GOAL, B_GROVE, bonusName);
+from hippos.arcade import (Screen, GW, GH, GPIX, rgb, dim, put, fill, disc, text, textC);
+from hippos.bonus import (Pad, Fx, fxPush, BONUS_RUN, BONUS_WON, BONUS_LOST, P_RIGHT, P_LEFT, P_UP, P_DOWN,
+    BX_SHOOT, BX_HIT, BX_BOOM, BX_PICKUP, BX_GOAL, spRow, spRowC, boxHit, lcg, lcgBelow);
+
+# the field: COLS x ROWS cells of 8 px from y = FY; Hattie's zone is the rows from ZROW down
+const COLS: int = 28;
+const ROWS: int = 28;
+const NCELL: int = 784;
+const FY: int = 24;
+const ZROW: int = 22;
+const ZONE_Y: int = 200;
+const FB: int = 248;
+const CELL16: int = 128;
+
+const MAXSEG: int = 24;
+const MAXSTUMP: int = 120;
+const MAXPART: int = 80;
+
+# Hattie: a 12 x 14 sprite
+const HW: int = 12;
+const HH: int = 14;
+
+# states
+const G_READY: int = 0;
+const G_PLAY: int = 1;
+const G_WIN: int = 2;
+const G_LOSE: int = 3;
+
+const READY_T: int = 70;
+const END_T: int = 60;
+const SAFE_T: int = 120;
 
 pub unique class GroveGame {
     pub var fx: Fx = Fx();
     pub var t: int = 0;
     pub var level: int = 1;
     pub var score: int = 0;
+    pub var rs: int = 1;
+    pub var state: int = 0;
+    pub var stateT: int = 0;
+    pub var bg: buffer[int, 57344];
+    # the stumps: a cell map (stump index + 1, 0 free) and each stump's top-left cell and hit points
+    pub var cell: buffer[int, 784];
+    pub var stc: buffer[int, 120];
+    pub var srw: buffer[int, 120];
+    pub var sthp: buffer[int, 120];
+    pub var nst: int = 0;
+    # the caterpillar's segments, in chain order (a chain runs from a head through the following non-heads);
+    # positions in 1/16 px from the field's top-left, heading for cell (tc, tr)
+    pub var nseg: int = 0;
+    pub var alive: buffer[int, 24];
+    pub var head: buffer[int, 24];
+    pub var sx: buffer[int, 24];
+    pub var sy: buffer[int, 24];
+    pub var tc: buffer[int, 24];
+    pub var tr: buffer[int, 24];
+    pub var dx: buffer[int, 24];
+    pub var dy: buffer[int, 24];
+    pub var spd: int = 14;
+    pub var left: int = 0;
+    # Hattie (1/16 px, screen coordinates of her sprite's top-left)
+    pub var hx: int = 0;
+    pub var hy: int = 0;
+    pub var hearts: int = 3;
+    pub var safeT: int = 0;
+    pub var walkT: int = 0;
+    # the mango pit (screen px)
+    pub var pitOn: bool = false;
+    pub var pitX: int = 0;
+    pub var pitY: int = 0;
+    pub var shots: int = 0;
+    # the beetle (1/16 px)
+    pub var bOn: bool = false;
+    pub var bx: int = 0;
+    pub var by: int = 0;
+    pub var bvx: int = 0;
+    pub var bvy: int = 0;
+    pub var bT: int = 0;
+    # splats (1/16 px)
+    pub var qx: buffer[int, 80];
+    pub var qy: buffer[int, 80];
+    pub var qvx: buffer[int, 80];
+    pub var qvy: buffer[int, 80];
+    pub var ql: buffer[int, 80];
+    pub var qc: buffer[int, 80];
+    pub var qNext: int = 0;
+}
+
+# --- small helpers ----------------------------------------------------------------------------------------------------
+
+func iabs(v: int): int {
+    if (v < 0) { return 0 - v; }
+    return v;
+}
+
+safe func rnd(edits m: GroveGame, n: int): int {
+    m.rs = lcg(m.rs);
+    return lcgBelow(m.rs, n);
+}
+
+func stumpAt(reads m: GroveGame, c: int, r: int): int {
+    if (c < 0 or r < 0 or c >= COLS or r >= ROWS) { return 0; }
+    return m.cell[r * COLS + c];
+}
+
+## A new stump with its top-left at cell (c, r), if its four cells are free and there is room.
+safe func addStump(edits m: GroveGame, c: int, r: int): bool {
+    if (c < 0 or r < 0 or c > COLS - 2 or r > ROWS - 2) { return false; }
+    if (m.nst >= MAXSTUMP) { return false; }
+    if (stumpAt(m, c, r) != 0 or stumpAt(m, c + 1, r) != 0 or stumpAt(m, c, r + 1) != 0 or stumpAt(m, c + 1, r + 1) != 0) {
+        return false;
+    }
+    let i = m.nst;
+    m.stc[i] = c;
+    m.srw[i] = r;
+    m.sthp[i] = 3;
+    m.nst = m.nst + 1;
+    let v = i + 1;
+    m.cell[r * COLS + c] = v;
+    m.cell[r * COLS + c + 1] = v;
+    m.cell[(r + 1) * COLS + c] = v;
+    m.cell[(r + 1) * COLS + c + 1] = v;
+    return true;
+}
+
+## Clears stump i: its cells go free and the last stump moves into its slot.
+safe func removeStump(edits m: GroveGame, i: int): void {
+    var k = 0;
+    while (k < NCELL) {
+        if (m.cell[k] == i + 1) { m.cell[k] = 0; }
+        k = k + 1;
+    }
+    let last = m.nst - 1;
+    if (i != last) {
+        m.stc[i] = m.stc[last];
+        m.srw[i] = m.srw[last];
+        m.sthp[i] = m.sthp[last];
+        var j = 0;
+        while (j < NCELL) {
+            if (m.cell[j] == last + 1) { m.cell[j] = i + 1; }
+            j = j + 1;
+        }
+    }
+    m.nst = last;
+    return;
+}
+
+## Whether the box (screen px) overlaps a stump's cells.
+func boxOnStump(reads m: GroveGame, x: int, y: int, w: int, h: int): bool {
+    var c0 = x / 8;
+    var c1 = (x + w - 1) / 8;
+    var r0 = (y - FY) / 8;
+    var r1 = (y + h - 1 - FY) / 8;
+    if (y < FY) { r0 = 0; }
+    var r = r0;
+    while (r <= r1) {
+        var c = c0;
+        while (c <= c1) {
+            if (stumpAt(m, c, r) != 0) { return true; }
+            c = c + 1;
+        }
+        r = r + 1;
+    }
+    return false;
+}
+
+safe func burst(edits m: GroveGame, x: int, y: int, n: int, c1: int, c2: int, sp: int): void {
+    var k = 0;
+    while (k < n) {
+        let p = m.qNext;
+        m.qNext = (m.qNext + 1) % MAXPART;
+        m.qx[p] = x * 16;
+        m.qy[p] = y * 16;
+        m.qvx[p] = rnd(edits: m, sp * 2 + 1) - sp;
+        m.qvy[p] = rnd(edits: m, sp * 2 + 1) - sp;
+        m.ql[p] = 14 + rnd(edits: m, 12);
+        if (k % 3 == 0) { m.qc[p] = c2; } else { m.qc[p] = c1; }
+        k = k + 1;
+    }
+    return;
+}
+
+# --- the round -------------------------------------------------------------------------------------------------------
+
+## The grove floor, drawn once a round: grass, blades, fallen leaves, Hattie's lighter zone.
+safe func makeBg(edits m: GroveGame): void {
+    let grass = rgb(74, 138, 52);
+    var i = 0;
+    while (i < GPIX) {
+        m.bg[i] = grass;
+        i = i + 1;
+    }
+    # a soft mottling in big patches
+    var p = 0;
+    while (p < 60) {
+        let cx = rnd(edits: m, GW);
+        let cy = FY + rnd(edits: m, FB - FY);
+        let rr = 6 + rnd(edits: m, 10);
+        var c = rgb(68, 128, 48);
+        if (p % 2 == 0) { c = rgb(80, 146, 56); }
+        var yy = cy - rr;
+        while (yy <= cy + rr) {
+            var xx = cx - rr;
+            while (xx <= cx + rr) {
+                let ddx = xx - cx;
+                let ddy = yy - cy;
+                if (ddx * ddx + ddy * ddy <= rr * rr and xx >= 0 and xx < GW and yy >= FY and yy < FB) {
+                    m.bg[yy * GW + xx] = c;
+                }
+                xx = xx + 1;
+            }
+            yy = yy + 1;
+        }
+        p = p + 1;
+    }
+    # grass blades
+    var b = 0;
+    while (b < 900) {
+        let x = rnd(edits: m, GW);
+        let y = FY + rnd(edits: m, FB - FY - 3);
+        var c = rgb(52, 108, 38);
+        if (b % 3 == 0) { c = rgb(110, 170, 70); }
+        m.bg[y * GW + x] = c;
+        m.bg[(y + 1) * GW + x] = c;
+        if (b % 2 == 0) { m.bg[(y + 2) * GW + x] = c; }
+        b = b + 1;
+    }
+    # fallen mango leaves
+    var f = 0;
+    while (f < 26) {
+        let x = rnd(edits: m, GW - 6);
+        let y = FY + rnd(edits: m, FB - FY - 4);
+        var c = rgb(40, 96, 40);
+        if (f % 3 == 0) { c = rgb(150, 140, 60); }
+        var k = 0;
+        while (k < 5) {
+            m.bg[(y + 1) * GW + x + k] = c;
+            if (k > 0 and k < 4) {
+                m.bg[y * GW + x + k] = c;
+                m.bg[(y + 2) * GW + x + k] = c;
+            }
+            k = k + 1;
+        }
+        f = f + 1;
+    }
+    # Hattie's zone: a touch lighter, edged with a dotted line
+    var y2 = ZONE_Y;
+    while (y2 < FB) {
+        var x2 = 0;
+        while (x2 < GW) {
+            let k2 = y2 * GW + x2;
+            let v = m.bg[k2] - 4278190080;
+            let r = v / 65536 + 14;
+            let g = (v / 256) % 256 + 14;
+            let bb = v % 256 + 8;
+            m.bg[k2] = rgb(r, g, bb);
+            x2 = x2 + 1;
+        }
+        y2 = y2 + 1;
+    }
+    var x3 = 0;
+    while (x3 < GW) {
+        if ((x3 / 3) % 2 == 0) { m.bg[(ZONE_Y - 1) * GW + x3] = rgb(150, 200, 110); }
+        x3 = x3 + 1;
+    }
+    # the strip under the bar (hearts) and the floor's last rows
+    var y4 = 0;
+    while (y4 < FY) {
+        var x4 = 0;
+        while (x4 < GW) {
+            var c = rgb(30, 58, 26);
+            if (y4 == FY - 1) { c = rgb(20, 40, 18); }
+            m.bg[y4 * GW + x4] = c;
+            x4 = x4 + 1;
+        }
+        y4 = y4 + 1;
+    }
+    var y5 = FB;
+    while (y5 < GH) {
+        var x5 = 0;
+        while (x5 < GW) {
+            m.bg[y5 * GW + x5] = rgb(30, 58, 26);
+            x5 = x5 + 1;
+        }
+        y5 = y5 + 1;
+    }
+    return;
 }
 
 pub safe func groveStart(edits m: GroveGame, seed: int, level: int): void {
     m.t = 0;
     m.level = level;
+    if (m.level < 1) { m.level = 1; }
     m.score = 0;
+    m.rs = seed % 2147483647;
+    if (m.rs <= 0) { m.rs = 7; }
+    m.state = G_READY;
+    m.stateT = 0;
+    m.fx.n = 0;
+    makeBg(edits: m);
+    # stumps
+    var k = 0;
+    while (k < NCELL) {
+        m.cell[k] = 0;
+        k = k + 1;
+    }
+    m.nst = 0;
+    var want = 20 + 4 * (m.level - 1);
+    if (want > 40) { want = 40; }
+    var tries = 0;
+    while (m.nst < want and tries < 400) {
+        let c = rnd(edits: m, COLS - 1);
+        let r = 2 + rnd(edits: m, ZROW - 4);
+        # keep a free cell around each stump so the grove stays open
+        if (not boxOnStump(m, c * 8 - 8, FY + r * 8 - 8, 32, 32)) { addStump(edits: m, c, r); }
+        tries = tries + 1;
+    }
+    # the caterpillar: enters at the top left, crawling right
+    var n = 10 + 2 * (m.level - 1);
+    if (n > MAXSEG) { n = MAXSEG; }
+    m.nseg = n;
+    m.left = n;
+    var s = 0;
+    while (s < MAXSEG) {
+        m.alive[s] = 0;
+        m.head[s] = 0;
+        s = s + 1;
+    }
+    s = 0;
+    while (s < n) {
+        m.alive[s] = 1;
+        let c = 0 - 1 - s;
+        m.sx[s] = c * CELL16;
+        m.sy[s] = 0;
+        m.tc[s] = c;
+        m.tr[s] = 0;
+        m.dx[s] = 1;
+        m.dy[s] = 1;
+        s = s + 1;
+    }
+    m.head[0] = 1;
+    m.spd = 12 + 3 * m.level;
+    if (m.spd > 36) { m.spd = 36; }
+    # Hattie
+    m.hx = ((GW - HW) / 2) * 16;
+    m.hy = (FB - HH - 4) * 16;
+    m.hearts = 3;
+    m.safeT = 0;
+    m.walkT = 0;
+    m.pitOn = false;
+    m.shots = 0;
+    m.bOn = false;
+    m.bT = 420;
+    var q = 0;
+    while (q < MAXPART) {
+        m.ql[q] = 0;
+        q = q + 1;
+    }
+    m.qNext = 0;
+    return;
+}
+
+# --- the caterpillar -------------------------------------------------------------------------------------------------
+
+## Segment i has reached its target cell: the next one sideways, or down (up, in the zone) a row and turn back.
+safe func nextCell(edits m: GroveGame, i: int): void {
+    let c = m.tc[i];
+    let r = m.tr[i];
+    let nc = c + m.dx[i];
+    var blocked = false;
+    if (m.dx[i] > 0 and nc >= COLS) { blocked = true; }
+    if (m.dx[i] < 0 and nc < 0) { blocked = true; }
+    if (not blocked and stumpAt(m, nc, r) != 0) { blocked = true; }
+    if (not blocked) {
+        m.tc[i] = nc;
+        return;
+    }
+    m.dx[i] = 0 - m.dx[i];
+    var nr = r + m.dy[i];
+    if (m.dy[i] > 0 and nr > ROWS - 1) {
+        m.dy[i] = -1;
+        nr = r - 1;
+    } else if (m.dy[i] < 0 and nr < ZROW) {
+        m.dy[i] = 1;
+        nr = r + 1;
+    }
+    m.tr[i] = nr;
+    return;
+}
+
+safe func moveSeg(edits m: GroveGame, i: int): void {
+    var v = m.spd;
+    var guard = 0;
+    while (v > 0 and guard < 8) {
+        let tx = m.tc[i] * CELL16;
+        let ty = m.tr[i] * CELL16;
+        let d = iabs(tx - m.sx[i]) + iabs(ty - m.sy[i]);
+        if (d == 0) {
+            nextCell(edits: m, i);
+            guard = guard + 1;
+        } else {
+            var step = v;
+            if (step > d) { step = d; }
+            if (tx > m.sx[i]) { m.sx[i] = m.sx[i] + step; }
+            else if (tx < m.sx[i]) { m.sx[i] = m.sx[i] - step; }
+            else if (ty > m.sy[i]) { m.sy[i] = m.sy[i] + step; }
+            else { m.sy[i] = m.sy[i] - step; }
+            v = v - step;
+        }
+    }
+    return;
+}
+
+## Segment i's centre on screen.
+func segX(reads m: GroveGame, i: int): int {
+    return (m.sx[i] + 64 + 8192) / 16 - 512;
+}
+
+func segY(reads m: GroveGame, i: int): int {
+    return FY + (m.sy[i] + 64) / 16;
+}
+
+## A pit hit segment i: it turns into a stump, and the one behind it leads the back half.
+safe func splatSeg(edits m: GroveGame, i: int): void {
+    let cx = segX(m, i);
+    let cy = segY(m, i);
+    if (m.head[i] != 0) {
+        m.score = m.score + 100;
+        fxPush(edits: m.fx, BX_PICKUP);
+    } else {
+        m.score = m.score + 10;
+        fxPush(edits: m.fx, BX_HIT);
+    }
+    m.alive[i] = 0;
+    m.head[i] = 0;
+    m.left = m.left - 1;
+    if (i + 1 < m.nseg and m.alive[i + 1] != 0) { m.head[i + 1] = 1; }
+    burst(edits: m, cx, cy, 14, rgb(120, 220, 60), rgb(250, 230, 70), 24);
+    # the stump grows where it fell (or just beside, if that spot is taken)
+    if (cx >= 0 and cx < GW) {
+        let c = (cx - 4) / 8;
+        let r = (cy - 4 - FY) / 8;
+        if (not addStump(edits: m, c, r)) {
+            if (not addStump(edits: m, c - 1, r)) {
+                if (not addStump(edits: m, c, r - 1)) { addStump(edits: m, c - 1, r - 1); }
+            }
+        }
+    }
+    return;
+}
+
+# --- Hattie, the pit, the beetle --------------------------------------------------------------------------------------
+
+## Hattie was touched: a heart lost, the creatures shoved back up the grove, a moment of safety.
+safe func hurt(edits m: GroveGame): void {
+    m.hearts = m.hearts - 1;
+    fxPush(edits: m.fx, BX_BOOM);
+    burst(edits: m, m.hx / 16 + HW / 2, m.hy / 16 + HH / 2, 16, rgb(255, 150, 190), rgb(255, 255, 255), 28);
+    m.bOn = false;
+    m.bT = 300;
+    m.pitOn = false;
+    # every segment moves up together (so the chains stay whole), as far as the top-most one allows
+    var minR = ROWS;
+    var i = 0;
+    while (i < m.nseg) {
+        if (m.alive[i] != 0) {
+            var r = m.sy[i] / CELL16;
+            if (m.tr[i] < r) { r = m.tr[i]; }
+            if (r < minR) { minR = r; }
+        }
+        i = i + 1;
+    }
+    var up = 10;
+    if (minR < up) { up = minR; }
+    i = 0;
+    while (i < m.nseg) {
+        m.sy[i] = m.sy[i] - up * CELL16;
+        m.tr[i] = m.tr[i] - up;
+        m.dy[i] = 1;
+        i = i + 1;
+    }
+    if (m.hearts <= 0) {
+        m.hearts = 0;
+        m.state = G_LOSE;
+        m.stateT = 0;
+    } else {
+        m.safeT = SAFE_T;
+    }
+    return;
+}
+
+safe func moveHattie(edits m: GroveGame, reads p: Pad): void {
+    let sp = 24;
+    var mx = 0;
+    var my = 0;
+    if (p.held[P_LEFT] != 0) { mx = mx - sp; }
+    if (p.held[P_RIGHT] != 0) { mx = mx + sp; }
+    if (p.held[P_UP] != 0) { my = my - sp; }
+    if (p.held[P_DOWN] != 0) { my = my + sp; }
+    if (mx != 0 or my != 0) { m.walkT = m.walkT + 1; }
+    # each axis on its own; a stump blocks her unless she is already standing on one (a fresh one)
+    if (mx != 0) {
+        var nx = m.hx + mx;
+        if (nx < 0) { nx = 0; }
+        if (nx > (GW - HW) * 16) { nx = (GW - HW) * 16; }
+        let was = boxOnStump(m, m.hx / 16 + 1, m.hy / 16 + 2, HW - 2, HH - 3);
+        if (was or not boxOnStump(m, nx / 16 + 1, m.hy / 16 + 2, HW - 2, HH - 3)) { m.hx = nx; }
+    }
+    if (my != 0) {
+        var ny = m.hy + my;
+        if (ny < ZONE_Y * 16) { ny = ZONE_Y * 16; }
+        if (ny > (FB - HH) * 16) { ny = (FB - HH) * 16; }
+        let was2 = boxOnStump(m, m.hx / 16 + 1, m.hy / 16 + 2, HW - 2, HH - 3);
+        if (was2 or not boxOnStump(m, m.hx / 16 + 1, ny / 16 + 2, HW - 2, HH - 3)) { m.hy = ny; }
+    }
+    return;
+}
+
+## The pit flies 6 px a tick, checked a pixel at a time so nothing is skipped.
+safe func movePit(edits m: GroveGame): void {
+    var k = 0;
+    while (k < 6 and m.pitOn) {
+        m.pitY = m.pitY - 1;
+        if (m.pitY < FY) {
+            m.pitOn = false;
+            return;
+        }
+        # a segment?
+        var i = 0;
+        while (i < m.nseg and m.pitOn) {
+            if (m.alive[i] != 0) {
+                let cx = segX(m, i);
+                let cy = segY(m, i);
+                if (boxHit(m.pitX - 1, m.pitY, 3, 4, cx - 4, cy - 4, 8, 8)) {
+                    m.pitOn = false;
+                    splatSeg(edits: m, i);
+                }
+            }
+            i = i + 1;
+        }
+        if (not m.pitOn) { return; }
+        # the beetle?
+        if (m.bOn and boxHit(m.pitX - 1, m.pitY, 3, 4, m.bx / 16, m.by / 16, 11, 9)) {
+            m.pitOn = false;
+            m.bOn = false;
+            m.bT = 360 + rnd(edits: m, 240);
+            m.score = m.score + 300;
+            fxPush(edits: m.fx, BX_HIT);
+            burst(edits: m, m.bx / 16 + 5, m.by / 16 + 4, 16, rgb(140, 80, 220), rgb(120, 220, 60), 26);
+            return;
+        }
+        # a stump?
+        let si = stumpAt(m, m.pitX / 8, (m.pitY - FY) / 8);
+        if (si != 0) {
+            m.pitOn = false;
+            let j = si - 1;
+            m.sthp[j] = m.sthp[j] - 1;
+            let scx = m.stc[j] * 8 + 8;
+            let scy = FY + m.srw[j] * 8 + 8;
+            burst(edits: m, m.pitX, m.pitY, 5, rgb(190, 140, 80), rgb(110, 70, 35), 18);
+            if (m.sthp[j] <= 0) {
+                m.score = m.score + 1;
+                burst(edits: m, scx, scy, 8, rgb(215, 170, 110), rgb(110, 70, 35), 22);
+                removeStump(edits: m, j);
+            }
+            return;
+        }
+        k = k + 1;
+    }
+    return;
+}
+
+safe func moveBeetle(edits m: GroveGame): void {
+    if (not m.bOn) {
+        m.bT = m.bT - 1;
+        if (m.bT <= 0) {
+            m.bOn = true;
+            var v = 20 + 4 * m.level;
+            if (v > 40) { v = 40; }
+            if (rnd(edits: m, 2) == 0) {
+                m.bx = -12 * 16;
+                m.bvx = v;
+            } else {
+                m.bx = GW * 16;
+                m.bvx = 0 - v;
+            }
+            m.by = (ZONE_Y + rnd(edits: m, FB - ZONE_Y - 10)) * 16;
+            m.bvy = v;
+            if (rnd(edits: m, 2) == 0) { m.bvy = 0 - v; }
+        }
+        return;
+    }
+    m.bx = m.bx + m.bvx;
+    m.by = m.by + m.bvy;
+    if (m.by < (ZONE_Y - 6) * 16) {
+        m.by = (ZONE_Y - 6) * 16;
+        m.bvy = iabs(m.bvy);
+    }
+    if (m.by > (FB - 9) * 16) {
+        m.by = (FB - 9) * 16;
+        m.bvy = 0 - iabs(m.bvy);
+    }
+    if ((m.bvx > 0 and m.bx > GW * 16) or (m.bvx < 0 and m.bx < -12 * 16)) {
+        m.bOn = false;
+        var w = 480 - 40 * m.level;
+        if (w < 200) { w = 200; }
+        m.bT = w + rnd(edits: m, 240);
+    }
+    return;
+}
+
+safe func moveParts(edits m: GroveGame): void {
+    var p = 0;
+    while (p < MAXPART) {
+        if (m.ql[p] > 0) {
+            m.qx[p] = m.qx[p] + m.qvx[p];
+            m.qy[p] = m.qy[p] + m.qvy[p];
+            m.qvx[p] = (m.qvx[p] * 7) / 8;
+            m.qvy[p] = (m.qvy[p] * 7) / 8;
+            m.ql[p] = m.ql[p] - 1;
+        }
+        p = p + 1;
+    }
     return;
 }
 
 pub safe func groveTick(edits m: GroveGame, reads p: Pad): int {
     m.t = m.t + 1;
-    if (p.fire) {
-        m.score = 500;
-        fxPush(edits: m.fx, BX_GOAL);
-        return BONUS_WON;
+    m.stateT = m.stateT + 1;
+    moveParts(edits: m);
+    if (m.state == G_READY) {
+        moveHattie(edits: m, p);
+        if (m.stateT >= READY_T) {
+            m.state = G_PLAY;
+            m.stateT = 0;
+        }
+        return BONUS_RUN;
     }
-    if (p.held[P_DOWN] != 0) { return BONUS_LOST; }
+    if (m.state == G_WIN) {
+        if (m.stateT % 10 == 1) {
+            burst(edits: m, m.hx / 16 + HW / 2, m.hy / 16, 6, rgb(255, 70, 100), rgb(255, 225, 60), 20);
+        }
+        if (m.stateT >= END_T) { return BONUS_WON; }
+        return BONUS_RUN;
+    }
+    if (m.state == G_LOSE) {
+        if (m.stateT >= END_T) { return BONUS_LOST; }
+        return BONUS_RUN;
+    }
+    # play
+    moveHattie(edits: m, p);
+    if (m.safeT > 0) { m.safeT = m.safeT - 1; }
+    if (not m.pitOn and (p.fire or p.fireHeld)) {
+        m.pitOn = true;
+        m.pitX = m.hx / 16 + HW / 2;
+        m.pitY = m.hy / 16;
+        # quietly: it fires a lot, so only every other pit makes the sound
+        if (m.shots % 2 == 0) { fxPush(edits: m.fx, BX_SHOOT); }
+        m.shots = m.shots + 1;
+    }
+    var i = 0;
+    while (i < m.nseg) {
+        if (m.alive[i] != 0) { moveSeg(edits: m, i); }
+        i = i + 1;
+    }
+    if (m.pitOn) { movePit(edits: m); }
+    moveBeetle(edits: m);
+    if (m.left <= 0) {
+        m.state = G_WIN;
+        m.stateT = 0;
+        m.bOn = false;
+        m.pitOn = false;
+        fxPush(edits: m.fx, BX_GOAL);
+        return BONUS_RUN;
+    }
+    # touches
+    if (m.safeT == 0) {
+        let hx = m.hx / 16;
+        let hy = m.hy / 16;
+        var hit = false;
+        var j = 0;
+        while (j < m.nseg and not hit) {
+            if (m.alive[j] != 0) {
+                if (boxHit(hx + 2, hy + 2, HW - 4, HH - 4, segX(m, j) - 3, segY(m, j) - 3, 6, 6)) { hit = true; }
+            }
+            j = j + 1;
+        }
+        if (m.bOn and boxHit(hx + 2, hy + 2, HW - 4, HH - 4, m.bx / 16 + 1, m.by / 16 + 1, 9, 7)) { hit = true; }
+        if (hit) { hurt(edits: m); }
+    }
     return BONUS_RUN;
 }
 
+# --- drawing ---------------------------------------------------------------------------------------------------------
+
+safe func drawStump(edits m: GroveGame, edits s: Screen, j: int): void {
+    let cx = m.stc[j] * 8 + 8;
+    let cy = FY + m.srw[j] * 8 + 8;
+    let hp = m.sthp[j];
+    var r = 7;
+    if (hp == 2) { r = 5; }
+    if (hp <= 1) { r = 3; }
+    disc(edits: s, cx + 1, cy + 1, r, rgb(40, 76, 30));
+    disc(edits: s, cx, cy, r, rgb(85, 52, 24));
+    disc(edits: s, cx, cy, r - 1, rgb(140, 92, 46));
+    if (r >= 5) {
+        disc(edits: s, cx, cy, r - 2, rgb(222, 180, 118));
+        disc(edits: s, cx, cy, r - 4, rgb(180, 132, 76));
+        disc(edits: s, cx, cy, r - 5, rgb(222, 180, 118));
+    } else {
+        disc(edits: s, cx, cy, r - 2, rgb(222, 180, 118));
+    }
+    put(edits: s, cx, cy, rgb(150, 100, 52));
+    # a crack in a battered stump
+    if (hp == 2) {
+        put(edits: s, cx + 2, cy - 1, rgb(85, 52, 24));
+        put(edits: s, cx + 3, cy - 2, rgb(85, 52, 24));
+    }
+    return;
+}
+
+safe func drawSeg(edits m: GroveGame, edits s: Screen, i: int): void {
+    let cx = segX(m, i);
+    var cy = segY(m, i);
+    if ((m.t / 6 + i) % 2 == 0) { cy = cy - 1; }
+    if (cx < -6 or cx > GW + 6) { return; }
+    # which way it is going
+    var fx = m.dx[i];
+    var fy = 0;
+    let vert = m.tr[i] * CELL16 != m.sy[i];
+    if (vert) {
+        fx = 0;
+        fy = 1;
+        if (m.tr[i] * CELL16 < m.sy[i]) { fy = -1; }
+    }
+    let px = 0 - fy;
+    let py = fx;
+    let dark = rgb(40, 110, 30);
+    # little feet, stepping
+    let st = (m.t / 5 + i) % 2;
+    put(edits: s, cx + px * 4 + fx * (st * 2 - 1), cy + py * 4 + fy * (st * 2 - 1), dark);
+    put(edits: s, cx - px * 4 - fx * (st * 2 - 1), cy - py * 4 - fy * (st * 2 - 1), dark);
+    if (m.head[i] != 0) {
+        disc(edits: s, cx, cy, 4, rgb(30, 100, 25));
+        disc(edits: s, cx, cy, 3, rgb(70, 170, 45));
+        put(edits: s, cx - 1, cy - 2, rgb(160, 230, 120));
+        # eyes
+        let ex = cx + fx * 2;
+        let ey = cy + fy * 2;
+        put(edits: s, ex + px * 2, ey + py * 2, rgb(255, 255, 255));
+        put(edits: s, ex - px * 2, ey - py * 2, rgb(255, 255, 255));
+        put(edits: s, ex + px * 2 + fx, ey + py * 2 + fy, rgb(25, 12, 25));
+        put(edits: s, ex - px * 2 + fx, ey - py * 2 + fy, rgb(25, 12, 25));
+        # antennae with yellow tips
+        let wig = (m.t / 8) % 2;
+        let ant = rgb(30, 36, 18);
+        put(edits: s, cx + fx * 4 + px * 2, cy + fy * 4 + py * 2, ant);
+        put(edits: s, cx + fx * 4 - px * 2, cy + fy * 4 - py * 2, ant);
+        put(edits: s, cx + fx * 5 + px * (3 + wig), cy + fy * 5 + py * (3 + wig), ant);
+        put(edits: s, cx + fx * 5 - px * (3 + wig), cy + fy * 5 - py * (3 + wig), ant);
+        put(edits: s, cx + fx * 6 + px * (4 + wig), cy + fy * 6 + py * (4 + wig), rgb(255, 225, 60));
+        put(edits: s, cx + fx * 6 - px * (4 + wig), cy + fy * 6 - py * (4 + wig), rgb(255, 225, 60));
+    } else {
+        disc(edits: s, cx, cy, 4, dark);
+        disc(edits: s, cx, cy, 3, rgb(120, 205, 60));
+        # the yellow stripe across the body
+        let yel = rgb(250, 225, 60);
+        var k = -3;
+        while (k <= 3) {
+            put(edits: s, cx + px * k, cy + py * k, yel);
+            put(edits: s, cx + px * k - fx, cy + py * k - fy, yel);
+            k = k + 1;
+        }
+        put(edits: s, cx - 2, cy - 2, rgb(190, 240, 150));
+    }
+    return;
+}
+
+safe func drawBeetle(edits m: GroveGame, edits s: Screen): void {
+    let x = m.bx / 16;
+    let y = m.by / 16;
+    let a = (m.t / 4) % 2 == 0;
+    let flip = m.bvx < 0;
+    if (a) {
+        spRow(edits: s, "..k.....k..", x, y, 1, flip);
+        spRow(edits: s, "k..kBBBk..k", x, y + 1, 1, flip);
+        spRow(edits: s, ".kBvvBvvBk.", x, y + 2, 1, flip);
+        spRow(edits: s, "..BvcBvvB..", x, y + 3, 1, flip);
+        spRow(edits: s, "kkBvvBvvBkk", x, y + 4, 1, flip);
+        spRow(edits: s, "..BvvBvvB..", x, y + 5, 1, flip);
+        spRow(edits: s, ".kBBvBvBBk.", x, y + 6, 1, flip);
+        spRow(edits: s, "k...BBB...k", x, y + 7, 1, flip);
+    } else {
+        spRow(edits: s, ".k.......k.", x, y, 1, flip);
+        spRow(edits: s, "...kBBBk...", x, y + 1, 1, flip);
+        spRow(edits: s, "kkBvvBvvBkk", x, y + 2, 1, flip);
+        spRow(edits: s, "..BvcBvvB..", x, y + 3, 1, flip);
+        spRow(edits: s, ".kBvvBvvBk.", x, y + 4, 1, flip);
+        spRow(edits: s, "k.BvvBvvB.k", x, y + 5, 1, flip);
+        spRow(edits: s, "..BBvBvBB..", x, y + 6, 1, flip);
+        spRow(edits: s, ".k..BBB..k.", x, y + 7, 1, flip);
+    }
+    return;
+}
+
+## Hattie from above, nose up: `frame` 0/1 steps her feet; `mode` 0 normal, 1 grey (lost).
+safe func drawHattie(edits s: Screen, x: int, y: int, frame: int, mode: int, flip: bool): void {
+    var rows: list[string] = [];
+    rows.push("....pppp....");
+    rows.push("...pkppkp...");
+    rows.push("...pppppp.f.");
+    rows.push("..dwkppkwfyf");
+    rows.push("..dppppppdf.");
+    rows.push("...dppppd...");
+    if (frame == 0) {
+        rows.push("dd.pppppp.dd");
+        rows.push(".dppppppppd.");
+        rows.push(".pppppdpppp.");
+        rows.push(".pppppdpppp.");
+        rows.push(".dppppppppd.");
+        rows.push("dd.pppppp.dd");
+    } else {
+        rows.push("...pppppp...");
+        rows.push("ddppppppppdd");
+        rows.push(".pppppdpppp.");
+        rows.push(".pppppdpppp.");
+        rows.push("ddppppppppdd");
+        rows.push("...pppppp...");
+    }
+    rows.push("...dppppd...");
+    rows.push(".....dd.....");
+    var r = 0;
+    while (r < 14) {
+        if (mode == 1) {
+            # she droops grey, the flower still bright
+            spRowC(edits: s, rows[r], x, y + r, 1, flip, rgb(160, 120, 140));
+            if (r <= 3) {
+                let row = rows[r];
+                var k = 0;
+                while (k < 12) {
+                    var sk = k;
+                    if (flip) { sk = 11 - k; }
+                    let ch = row.byteAt(sk);
+                    if (ch == 102 or ch == 121 or ch == 107) {
+                        var c = rgb(255, 70, 100);
+                        if (ch == 121) { c = rgb(255, 225, 60); }
+                        if (ch == 107) { c = rgb(25, 12, 25); }
+                        put(edits: s, x + k, y + r, c);
+                    }
+                    k = k + 1;
+                }
+            }
+        } else {
+            spRow(edits: s, rows[r], x, y + r, 1, flip);
+        }
+        r = r + 1;
+    }
+    return;
+}
+
+safe func drawHeart(edits s: Screen, x: int, y: int, full: bool): void {
+    var c = rgb(255, 70, 100);
+    if (not full) { c = rgb(70, 80, 70); }
+    spRowC(edits: s, ".ff.ff.", x, y, 1, false, c);
+    spRowC(edits: s, "fffffff", x, y + 1, 1, false, c);
+    spRowC(edits: s, "fffffff", x, y + 2, 1, false, c);
+    spRowC(edits: s, ".fffff.", x, y + 3, 1, false, c);
+    spRowC(edits: s, "..fff..", x, y + 4, 1, false, c);
+    spRowC(edits: s, "...f...", x, y + 5, 1, false, c);
+    if (full) { put(edits: s, x + 1, y + 1, rgb(255, 200, 210)); }
+    return;
+}
+
 pub safe func groveDraw(edits m: GroveGame, edits s: Screen): void {
-    clear(edits: s, rgb(20, 10, 40));
-    textC(edits: s, bonusName(B_GROVE), 100, rgb(255, 225, 60), 1);
-    textC(edits: s, "STUB: SPACE WINS  DOWN LOSES", 120, rgb(200, 200, 220), 1);
+    var i = 0;
+    while (i < GPIX) {
+        s.fb[i] = m.bg[i];
+        i = i + 1;
+    }
+    # stumps
+    var j = 0;
+    while (j < m.nst) {
+        drawStump(edits: m, edits: s, j);
+        j = j + 1;
+    }
+    # the pit
+    if (m.pitOn) {
+        fill(edits: s, m.pitX - 1, m.pitY, 3, 4, rgb(235, 200, 130));
+        put(edits: s, m.pitX, m.pitY + 1, rgb(160, 110, 50));
+        put(edits: s, m.pitX, m.pitY + 2, rgb(160, 110, 50));
+        put(edits: s, m.pitX, m.pitY + 5, rgb(140, 200, 100));
+    }
+    # the caterpillar, tail first so heads sit on top
+    var k = m.nseg - 1;
+    while (k >= 0) {
+        if (m.alive[k] != 0) { drawSeg(edits: m, edits: s, k); }
+        k = k - 1;
+    }
+    if (m.bOn) { drawBeetle(edits: m, edits: s); }
+    # Hattie
+    let hx = m.hx / 16;
+    var hy = m.hy / 16;
+    var frame = (m.walkT / 6) % 2;
+    if (m.state == G_WIN) {
+        hy = hy - ((m.stateT / 8) % 2) * 3;
+        frame = (m.stateT / 8) % 2;
+        drawHattie(edits: s, hx, hy, frame, 0, (m.stateT / 16) % 2 == 1);
+    } else if (m.state == G_LOSE) {
+        var shake = 0;
+        if (m.stateT < 30) { shake = (m.stateT % 4) / 2 * 2 - 1; }
+        drawHattie(edits: s, hx + shake, hy, 0, 1, false);
+        # a tear each side
+        if (m.stateT > 12) {
+            let ty = hy + 4 + (m.stateT / 4) % 6;
+            put(edits: s, hx + 2, ty, rgb(120, 200, 255));
+            put(edits: s, hx + 9, ty, rgb(120, 200, 255));
+        }
+    } else if (m.safeT == 0 or (m.t / 4) % 2 == 0) {
+        drawHattie(edits: s, hx, hy, frame, 0, false);
+    }
+    # splats
+    var q = 0;
+    while (q < MAXPART) {
+        if (m.ql[q] > 0) {
+            var c = m.qc[q];
+            if (m.ql[q] < 10) { c = dim(c, (m.ql[q] * 100) / 10); }
+            let x = m.qx[q] / 16;
+            let y = m.qy[q] / 16;
+            if (m.ql[q] > 12) { fill(edits: s, x, y, 2, 2, c); } else { put(edits: s, x, y, c); }
+        }
+        q = q + 1;
+    }
+    # under the bar: hearts, the segments left
+    var h = 0;
+    while (h < 3) {
+        drawHeart(edits: s, 4 + h * 10, 15, h < m.hearts);
+        h = h + 1;
+    }
+    let lt = "LEFT " + m.left.to_string();
+    text(edits: s, lt, GW - 4 - lt.length() * 6 + 1, 15, rgb(250, 225, 60), 1);
+    if (m.state == G_READY) {
+        if ((m.stateT / 10) % 4 != 3) {
+            fill(edits: s, 72, 120, 80, 20, rgb(20, 40, 18));
+            textC(edits: s, "READY!", 124, rgb(255, 225, 60), 2);
+        }
+        textC(edits: s, "SPACE SPITS PITS", 150, rgb(230, 245, 220), 1);
+    }
+    if (m.state == G_WIN) { textC(edits: s, "SPLAT!", 124, rgb(255, 225, 60), 2); }
+    if (m.state == G_LOSE) { textC(edits: s, "OUCH!", 124, rgb(255, 110, 90), 2); }
     return;
 }
 
