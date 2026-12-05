@@ -1,42 +1,1131 @@
 @mode(host.native)
 
-# dash — bonus game B_DASH (see bonus.loup). A STUB until the real game lands: Space wins, Down loses.
+# dash — bonus game B_DASH (see bonus.loup): WATERING HOLE DASH, a lane-crossing game seen from above.
+#
+# Hattie starts on the grass at the bottom. Above her a dusty safari road (tour jeeps, a supply truck, a zebra
+# minibus, a motorbike), a grassy middle bank, then the river: logs and crocodile backs to ride (some crocodiles sink
+# for a moment; they blink first). Hippos can't swim, so falling in is a loss. At the top, five mud wallows: get her
+# into all five. One hop per arrow press; 3 tries a round; 30 seconds a crossing.
 
-from hippos.arcade import (Screen, GW, GH, rgb, fill, clear, textC);
-from hippos.bonus import (Pad, Fx, fxPush, BONUS_RUN, BONUS_WON, BONUS_LOST, P_DOWN, BX_GOAL, B_DASH, bonusName);
+from hippos.arcade import (Screen, GW, GH, rgb, dim, put, fill, clear, disc, text, textC);
+from hippos.bonus import (Pad, Fx, fxPush, BONUS_RUN, BONUS_WON, BONUS_LOST, P_RIGHT, P_LEFT, P_UP, P_DOWN, BX_STEP,
+    BX_HIT, BX_SPLASH, BX_PICKUP, BX_GOAL, pal, spRow, spRowC, boxHit, lcg, lcgBelow);
+
+# the board: 12 rows of 16 px from Y0; row 0 the wallows, 1-5 the river, 6 the middle bank, 7-10 the road, 11 the start
+const Y0: int = 30;
+const NROW: int = 12;
+const ROW_START: int = 11;
+const ROW_BANK: int = 6;
+## Lane objects travel round a ring this wide (px), from x = -48 to 272, so they enter and leave off screen.
+const RING: int = 320;
+const NOB: int = 6;
+const HOP_T: int = 6;
+const TIME_T: int = 1800;
+const NWAL: int = 5;
+
+# lane object kinds
+const K_JEEP: int = 1;
+const K_TRUCK: int = 2;
+const K_BUS: int = 3;
+const K_BIKE: int = 4;
+const K_LOG: int = 5;
+const K_CROC: int = 6;
+
+# states
+const S_READY: int = 0;
+const S_PLAY: int = 1;
+const S_DIE: int = 2;
+const S_FLOP: int = 3;
+const S_WIN: int = 4;
+const S_RESPAWN: int = 5;
+
+# ways to lose a try
+const D_FLAT: int = 0;
+const D_SPLASH: int = 1;
+const D_BANK: int = 2;
+const D_FULL: int = 3;
+const D_TIME: int = 4;
+
+const DIE_T: int = 75;
+const FLOP_T: int = 45;
+const WIN_T: int = 70;
 
 pub unique class DashGame {
     pub var fx: Fx = Fx();
     pub var t: int = 0;
     pub var level: int = 1;
     pub var score: int = 0;
+    pub var rng: int = 1;
+    pub var st: int = 0;
+    pub var stT: int = 0;
+    pub var tries: int = 3;
+    # Hattie: x (left edge, px x 16), row, the hop in progress (ticks left, where from), facing, a queued press
+    pub var hx: int = 0;
+    pub var hrow: int = 11;
+    pub var hopT: int = 0;
+    pub var hopFx: int = 0;
+    pub var hopFrow: int = 11;
+    pub var face: int = 2;
+    pub var pend: int = -1;
+    pub var prev: buffer[int, 4];
+    pub var holdT: buffer[int, 4];
+    pub var best: int = 11;
+    pub var timeLeft: int = 1800;
+    pub var death: int = 0;
+    pub var deathX: int = 0;
+    pub var deathRow: int = 0;
+    pub var filled: buffer[int, 5];
+    pub var nfilled: int = 0;
+    pub var lastWal: int = -1;
+    # the lanes, by row: speed (px x 16 a tick, signed), ring position (px x 16), objects
+    pub var spd: buffer[int, 12];
+    pub var shift: buffer[int, 12];
+    pub var nob: buffer[int, 12];
+    pub var oOff: buffer[int, 72];
+    pub var oLen: buffer[int, 72];
+    pub var oKind: buffer[int, 72];
+    pub var oSink: buffer[int, 72];
+    pub var sinkP: int = 300;
+}
+
+# --- small helpers ----------------------------------------------------------------------------------------------------
+
+func iabs(v: int): int {
+    if (v < 0) { return 0 - v; }
+    return v;
+}
+
+func rowY(r: int): int {
+    return Y0 + r * 16;
+}
+
+func isRiver(r: int): bool {
+    return r >= 1 and r <= 5;
+}
+
+func isRoad(r: int): bool {
+    return r >= 7 and r <= 10;
+}
+
+func wallowX(i: int): int {
+    return 22 + 45 * i;
+}
+
+## Hattie's drawn x (px) while a hop is in flight.
+func drawX(reads m: DashGame): int {
+    if (m.hopT > 0) { return (m.hx + ((m.hopFx - m.hx) * m.hopT) / HOP_T) / 16; }
+    return m.hx / 16;
+}
+
+## Hattie's drawn y (px), before the hop's lift.
+func drawY(reads m: DashGame): int {
+    if (m.hopT > 0) {
+        let a = rowY(m.hrow);
+        let b = rowY(m.hopFrow);
+        return a + ((b - a) * m.hopT) / HOP_T;
+    }
+    return rowY(m.hrow);
+}
+
+## The row that counts for traffic: the one she left until half way through a hop.
+func hitRow(reads m: DashGame): int {
+    if (m.hopT * 2 > HOP_T) { return m.hopFrow; }
+    return m.hrow;
+}
+
+## Object i's left edge on screen (px); its wrapped copy is RING to the left.
+func objX(reads m: DashGame, row: int, i: int): int {
+    let ringFx = RING * 16;
+    var p = (m.oOff[i] * 16 + m.shift[row]) % ringFx;
+    if (p < 0) { p = p + ringFx; }
+    return p / 16 - 48;
+}
+
+## A crocodile's dive: 0 up, 1 blinking (about to dive), 2 under, 3 coming up. Non-divers are always 0.
+func crocPhase(reads m: DashGame, i: int): int {
+    if (m.oKind[i] != K_CROC or m.oSink[i] < 0) { return 0; }
+    let c = (m.t + m.oSink[i]) % m.sinkP;
+    if (c < m.sinkP - 90) { return 0; }
+    if (c < m.sinkP - 50) { return 1; }
+    if (c < m.sinkP - 10) { return 2; }
+    return 3;
+}
+
+## The object under px x `hc` in river row `row` that she can stand on, or -1.
+func standOn(reads m: DashGame, row: int, hc: int): int {
+    var k = 0;
+    while (k < m.nob[row]) {
+        let i = row * NOB + k;
+        if (crocPhase(m, i) != 2) {
+            let ox = objX(m, row, i);
+            let len = m.oLen[i];
+            if (hc >= ox + 1 and hc < ox + len - 1) { return i; }
+            if (hc >= ox - RING + 1 and hc < ox - RING + len - 1) { return i; }
+        }
+        k = k + 1;
+    }
+    return -1;
+}
+
+## Does a vehicle in road row `row` touch Hattie at px x `x`?
+func hitCar(reads m: DashGame, row: int, x: int): bool {
+    var k = 0;
+    while (k < m.nob[row]) {
+        let i = row * NOB + k;
+        let ox = objX(m, row, i);
+        let len = m.oLen[i];
+        if (boxHit(x + 3, 0, 10, 1, ox + 2, 0, len - 4, 1)) { return true; }
+        if (boxHit(x + 3, 0, 10, 1, ox - RING + 2, 0, len - 4, 1)) { return true; }
+        k = k + 1;
+    }
+    return false;
+}
+
+# --- setting up -------------------------------------------------------------------------------------------------------
+
+safe func addObj(edits m: DashGame, row: int, off: int, len: int, kind: int, sinks: bool): void {
+    let k = m.nob[row];
+    if (k >= NOB) { return; }
+    let i = row * NOB + k;
+    m.oOff[i] = off;
+    m.oLen[i] = len;
+    m.oKind[i] = kind;
+    m.oSink[i] = -1;
+    if (sinks) {
+        m.rng = lcg(m.rng);
+        m.oSink[i] = lcgBelow(m.rng, m.sinkP);
+    }
+    m.nob[row] = k + 1;
+    return;
+}
+
+safe func setLane(edits m: DashGame, row: int, base: int, pct: int): void {
+    var v = (iabs(base) * pct) / 100;
+    if (v < 1) { v = 1; }
+    if (base < 0) { v = 0 - v; }
+    m.spd[row] = v;
+    m.rng = lcg(m.rng);
+    m.shift[row] = lcgBelow(m.rng, RING) * 16;
+    return;
+}
+
+## A new Hattie at the bottom, a fresh 30 seconds.
+safe func respawn(edits m: DashGame, st: int): void {
+    m.hrow = ROW_START;
+    m.hx = 104 * 16;
+    m.hopT = 0;
+    m.hopFx = m.hx;
+    m.hopFrow = ROW_START;
+    m.face = P_UP;
+    m.pend = -1;
+    m.best = ROW_START;
+    m.timeLeft = TIME_T;
+    m.st = st;
+    m.stT = 0;
+    return;
 }
 
 pub safe func dashStart(edits m: DashGame, seed: int, level: int): void {
+    var lv = level;
+    if (lv < 1) { lv = 1; }
     m.t = 0;
-    m.level = level;
+    m.level = lv;
     m.score = 0;
+    m.fx.n = 0;
+    m.rng = seed;
+    if (m.rng <= 0) { m.rng = 7; }
+    m.tries = 3;
+    m.nfilled = 0;
+    m.lastWal = -1;
+    m.death = 0;
+    var i = 0;
+    while (i < 4) {
+        m.prev[i] = 0;
+        m.holdT[i] = 0;
+        i = i + 1;
+    }
+    i = 0;
+    while (i < NWAL) {
+        m.filled[i] = 0;
+        i = i + 1;
+    }
+    i = 0;
+    while (i < NROW) {
+        m.spd[i] = 0;
+        m.shift[i] = 0;
+        m.nob[i] = 0;
+        i = i + 1;
+    }
+    i = 0;
+    while (i < NROW * NOB) {
+        m.oOff[i] = 0;
+        m.oLen[i] = 0;
+        m.oKind[i] = 0;
+        m.oSink[i] = -1;
+        i = i + 1;
+    }
+    # faster each level; logs shorter (so the gaps grow); crocodiles dive more often, and more of them
+    let pct = 100 + 25 * (lv - 1);
+    var cut = 12 * (lv - 1);
+    if (cut > 32) { cut = 32; }
+    m.sinkP = 300 - 40 * (lv - 1);
+    if (m.sinkP < 180) { m.sinkP = 180; }
+    # the road
+    setLane(edits: m, 10, -8, pct);
+    addObj(edits: m, 10, 0, 24, K_JEEP, false);
+    addObj(edits: m, 10, 110, 24, K_JEEP, false);
+    addObj(edits: m, 10, 215, 24, K_JEEP, false);
+    setLane(edits: m, 9, 20, pct);
+    addObj(edits: m, 9, 0, 16, K_BIKE, false);
+    addObj(edits: m, 9, 170, 16, K_BIKE, false);
+    setLane(edits: m, 8, -11, pct);
+    addObj(edits: m, 8, 30, 32, K_BUS, false);
+    addObj(edits: m, 8, 200, 32, K_BUS, false);
+    setLane(edits: m, 7, 7, pct);
+    addObj(edits: m, 7, 0, 48, K_TRUCK, false);
+    addObj(edits: m, 7, 165, 48, K_TRUCK, false);
+    # the river
+    setLane(edits: m, 5, 6, pct);
+    addObj(edits: m, 5, 0, 64 - cut, K_LOG, false);
+    addObj(edits: m, 5, 107, 64 - cut, K_LOG, false);
+    addObj(edits: m, 5, 214, 64 - cut, K_LOG, false);
+    setLane(edits: m, 4, -8, pct);
+    addObj(edits: m, 4, 0, 48, K_CROC, lv >= 2);
+    addObj(edits: m, 4, 107, 48, K_CROC, true);
+    addObj(edits: m, 4, 214, 48, K_CROC, lv >= 3);
+    setLane(edits: m, 3, 10, pct);
+    addObj(edits: m, 3, 0, 96 - cut, K_LOG, false);
+    addObj(edits: m, 3, 160, 96 - cut, K_LOG, false);
+    setLane(edits: m, 2, -7, pct);
+    addObj(edits: m, 2, 0, 48 - cut / 2, K_LOG, false);
+    addObj(edits: m, 2, 80, 48 - cut / 2, K_LOG, false);
+    addObj(edits: m, 2, 160, 48 - cut / 2, K_LOG, false);
+    addObj(edits: m, 2, 240, 48 - cut / 2, K_LOG, false);
+    setLane(edits: m, 1, 9, pct);
+    addObj(edits: m, 1, 0, 64 - cut, K_LOG, false);
+    addObj(edits: m, 1, 107, 48, K_CROC, lv >= 2);
+    addObj(edits: m, 1, 214, 64 - cut, K_LOG, false);
+    respawn(edits: m, S_READY);
+    return;
+}
+
+# --- playing ----------------------------------------------------------------------------------------------------------
+
+safe func moveLanes(edits m: DashGame): void {
+    let ringFx = RING * 16;
+    var r = 0;
+    while (r < NROW) {
+        var v = (m.shift[r] + m.spd[r]) % ringFx;
+        if (v < 0) { v = v + ringFx; }
+        m.shift[r] = v;
+        r = r + 1;
+    }
+    return;
+}
+
+## This tick's arrow press (an edge in Pad.held), or a slow repeat while one is held; -1 for none.
+safe func readPress(edits m: DashGame, reads p: Pad): int {
+    var res = -1;
+    var d = 0;
+    while (d < 4) {
+        let h = p.held[d];
+        if (h != 0) {
+            if (m.prev[d] == 0) {
+                res = d;
+                m.holdT[d] = 0;
+            } else {
+                m.holdT[d] = m.holdT[d] + 1;
+                if (m.holdT[d] >= 30) {
+                    res = d;
+                    m.holdT[d] = 10;
+                }
+            }
+        } else {
+            m.holdT[d] = 0;
+        }
+        m.prev[d] = h;
+        d = d + 1;
+    }
+    return res;
+}
+
+safe func die(edits m: DashGame, kind: int): void {
+    m.deathX = drawX(m);
+    if (m.deathX < 0) { m.deathX = 0; }
+    if (m.deathX > GW - 16) { m.deathX = GW - 16; }
+    m.deathRow = m.hrow;
+    m.death = kind;
+    m.tries = m.tries - 1;
+    m.hopT = 0;
+    m.pend = -1;
+    m.st = S_DIE;
+    m.stT = 0;
+    if (kind == D_SPLASH) { fxPush(edits: m.fx, BX_SPLASH); } else { fxPush(edits: m.fx, BX_HIT); }
+    return;
+}
+
+safe func startHop(edits m: DashGame, dir: int): void {
+    m.face = dir;
+    var nx = m.hx;
+    var nr = m.hrow;
+    if (dir == P_UP and nr > 0) { nr = nr - 1; }
+    if (dir == P_DOWN and nr < ROW_START) { nr = nr + 1; }
+    if (dir == P_LEFT) { nx = nx - 256; }
+    if (dir == P_RIGHT) { nx = nx + 256; }
+    if (nx < 0) { nx = 0; }
+    if (nx > (GW - 16) * 16) { nx = (GW - 16) * 16; }
+    if (nx == m.hx and nr == m.hrow) { return; }
+    m.hopFx = m.hx;
+    m.hopFrow = m.hrow;
+    m.hx = nx;
+    m.hrow = nr;
+    m.hopT = HOP_T;
+    fxPush(edits: m.fx, BX_STEP);
+    return;
+}
+
+## She has come down at the end of a hop.
+safe func land(edits m: DashGame): void {
+    let r = m.hrow;
+    if (r < m.best) {
+        m.best = r;
+        m.score = m.score + 10;
+    }
+    if (r == 0) {
+        let hc = m.hx / 16 + 8;
+        var w = -1;
+        var i = 0;
+        while (i < NWAL) {
+            if (iabs(hc - wallowX(i)) <= 10) { w = i; }
+            i = i + 1;
+        }
+        if (w < 0) {
+            die(edits: m, D_BANK);
+            return;
+        }
+        if (m.filled[w] != 0) {
+            die(edits: m, D_FULL);
+            return;
+        }
+        m.filled[w] = 1;
+        m.nfilled = m.nfilled + 1;
+        m.lastWal = w;
+        m.score = m.score + 200;
+        fxPush(edits: m.fx, BX_PICKUP);
+        m.stT = 0;
+        if (m.nfilled >= NWAL) {
+            fxPush(edits: m.fx, BX_GOAL);
+            m.st = S_WIN;
+        } else {
+            m.st = S_FLOP;
+        }
+        return;
+    }
+    if (isRiver(r)) {
+        let hc = m.hx / 16 + 8;
+        if (hc < 0 or hc >= GW or standOn(m, r, hc) < 0) { die(edits: m, D_SPLASH); }
+    }
+    return;
+}
+
+safe func playTick(edits m: DashGame, d: int): void {
+    m.timeLeft = m.timeLeft - 1;
+    if (m.timeLeft <= 0) {
+        die(edits: m, D_TIME);
+        return;
+    }
+    if (m.hopT > 0) {
+        # over the river she is aimed at the lane she is hopping into, so what she saw is where she lands
+        if (isRiver(m.hrow)) {
+            m.hx = m.hx + m.spd[m.hrow];
+            m.hopFx = m.hopFx + m.spd[m.hrow];
+        }
+        m.hopT = m.hopT - 1;
+        if (m.hopT == 0) {
+            land(edits: m);
+            if (m.st != S_PLAY) { return; }
+        } else if (d >= 0) {
+            m.pend = d;
+        }
+    } else if (isRiver(m.hrow)) {
+        # riding: carried along; carried off the edge, or the croc dives, and she is in the water
+        m.hx = m.hx + m.spd[m.hrow];
+        let hc = m.hx / 16 + 8;
+        if (hc < 0 or hc >= GW or standOn(m, m.hrow, hc) < 0) {
+            die(edits: m, D_SPLASH);
+            return;
+        }
+    }
+    if (m.hopT == 0) {
+        var dir = d;
+        if (dir < 0) { dir = m.pend; }
+        m.pend = -1;
+        if (dir >= 0) { startHop(edits: m, dir); }
+    }
+    let hr = hitRow(m);
+    if (isRoad(hr) and hitCar(m, hr, drawX(m))) { die(edits: m, D_FLAT); }
     return;
 }
 
 pub safe func dashTick(edits m: DashGame, reads p: Pad): int {
     m.t = m.t + 1;
-    if (p.fire) {
-        m.score = 500;
-        fxPush(edits: m.fx, BX_GOAL);
-        return BONUS_WON;
+    m.stT = m.stT + 1;
+    moveLanes(edits: m);
+    let d = readPress(edits: m, p);
+    if (m.st == S_READY) {
+        if (m.stT >= 60) {
+            m.st = S_PLAY;
+            m.stT = 0;
+        }
+    } else if (m.st == S_RESPAWN) {
+        if (m.stT >= 24) {
+            m.st = S_PLAY;
+            m.stT = 0;
+        }
+    } else if (m.st == S_PLAY) {
+        playTick(edits: m, d);
+    } else if (m.st == S_DIE) {
+        if (m.stT >= DIE_T) {
+            if (m.tries <= 0) { return BONUS_LOST; }
+            respawn(edits: m, S_RESPAWN);
+        }
+    } else if (m.st == S_FLOP) {
+        if (m.stT >= FLOP_T) { respawn(edits: m, S_RESPAWN); }
+    } else if (m.st == S_WIN) {
+        if (m.stT >= WIN_T) { return BONUS_WON; }
     }
-    if (p.held[P_DOWN] != 0) { return BONUS_LOST; }
     return BONUS_RUN;
-}
-
-pub safe func dashDraw(edits m: DashGame, edits s: Screen): void {
-    clear(edits: s, rgb(20, 10, 40));
-    textC(edits: s, bonusName(B_DASH), 100, rgb(255, 225, 60), 1);
-    textC(edits: s, "STUB: SPACE WINS  DOWN LOSES", 120, rgb(200, 200, 220), 1);
-    return;
 }
 
 pub func dashScore(reads m: DashGame): int {
     return m.score;
+}
+
+# --- Hattie -----------------------------------------------------------------------------------------------------------
+
+## Hattie from above, facing up: snout and nostrils, eyes, ears with the flower behind her right ear, four stubby
+## legs, a little tail. `happy` closes her eyes in a smile.
+func hattieRows(happy: bool): list[string] {
+    var r: list[string] = [];
+    r.push("....pppppppp....");
+    r.push("...ppkppppkpp...");
+    r.push("...pppppppppp...");
+    if (happy) { r.push("..pdkppppppkdfff"); } else { r.push("..pkwppppppwkfff"); }
+    r.push(".ddpppppppppdfyf");
+    r.push(".dpppppppppppfff");
+    r.push("..pppppppppppp..");
+    r.push("ddppppppppppppdd");
+    r.push("ddpppppppppppdd.");
+    r.push(".pppppppppppppd.");
+    r.push(".pppppppppppppd.");
+    r.push(".ppppppppppppdd.");
+    r.push("ddpppppppppppddd");
+    r.push("ddppppppppppppdd");
+    r.push("..pppppppppppd..");
+    r.push(".......dd.......");
+    return r;
+}
+
+## Hattie's rows `r0`..`r1`-1 at (x, y), turned to face `dir`.
+safe func drawHattie(edits s: Screen, x: int, y: int, dir: int, happy: bool, r1: int): void {
+    let rows = hattieRows(happy);
+    var yy = 0;
+    while (yy < r1) {
+        var xx = 0;
+        while (xx < 16) {
+            var sx = xx;
+            var sy = yy;
+            if (dir == P_DOWN) {
+                sx = 15 - xx;
+                sy = 15 - yy;
+            } else if (dir == P_RIGHT) {
+                sx = yy;
+                sy = 15 - xx;
+            } else if (dir == P_LEFT) {
+                sx = 15 - yy;
+                sy = xx;
+            }
+            let c = pal(rows[sy].byteAt(sx));
+            if (c >= 0) { put(edits: s, x + xx, y + yy, c); }
+            xx = xx + 1;
+        }
+        yy = yy + 1;
+    }
+    return;
+}
+
+## Flattened: a pink pancake with crossed-out eyes and her flower knocked sideways.
+safe func drawPancake(edits s: Screen, x: int, y: int): void {
+    let p = pal(112);
+    let d = pal(100);
+    let k = pal(107);
+    fill(edits: s, x + 3, y + 4, 10, 1, d);
+    fill(edits: s, x + 1, y + 5, 14, 1, p);
+    fill(edits: s, x - 1, y + 6, 18, 4, p);
+    fill(edits: s, x + 1, y + 10, 14, 1, p);
+    fill(edits: s, x + 3, y + 11, 10, 1, d);
+    fill(edits: s, x - 2, y + 7, 1, 2, d);
+    fill(edits: s, x + 17, y + 7, 1, 2, d);
+    var e = 0;
+    while (e < 2) {
+        let ex = x + 3 + e * 7;
+        put(edits: s, ex, y + 6, k);
+        put(edits: s, ex + 2, y + 6, k);
+        put(edits: s, ex + 1, y + 7, k);
+        put(edits: s, ex, y + 8, k);
+        put(edits: s, ex + 2, y + 8, k);
+        e = e + 1;
+    }
+    fill(edits: s, x + 6, y + 9, 4, 1, k);
+    fill(edits: s, x + 15, y + 1, 3, 3, pal(102));
+    put(edits: s, x + 16, y + 2, pal(121));
+    return;
+}
+
+func ringDx(i: int): int {
+    let j = i % 8;
+    if (j == 0) { return 7; }
+    if (j == 1) { return 5; }
+    if (j == 2) { return 0; }
+    if (j == 3) { return -5; }
+    if (j == 4) { return -7; }
+    if (j == 5) { return -5; }
+    if (j == 6) { return 0; }
+    return 5;
+}
+
+func ringDy(i: int): int {
+    let j = i % 8;
+    if (j == 0) { return 0; }
+    if (j == 1) { return 2; }
+    if (j == 2) { return 3; }
+    if (j == 3) { return 2; }
+    if (j == 4) { return 0; }
+    if (j == 5) { return -2; }
+    if (j == 6) { return -3; }
+    return -2;
+}
+
+## Three little stars circling her head.
+safe func drawDizzy(edits s: Screen, cx: int, cy: int, t: int): void {
+    let c = pal(121);
+    var k = 0;
+    while (k < 3) {
+        let a = t / 4 + k * 3;
+        let x = cx + ringDx(a);
+        let y = cy + ringDy(a);
+        put(edits: s, x, y, c);
+        put(edits: s, x - 1, y, c);
+        put(edits: s, x + 1, y, c);
+        put(edits: s, x, y - 1, c);
+        put(edits: s, x, y + 1, c);
+        k = k + 1;
+    }
+    return;
+}
+
+func isqrt(v: int): int {
+    var r = 0;
+    while ((r + 1) * (r + 1) <= v) { r = r + 1; }
+    return r;
+}
+
+## A ring of radius r (the splash).
+safe func drawRing(edits s: Screen, cx: int, cy: int, r: int, c: int): void {
+    var dx = 0 - r;
+    while (dx <= r) {
+        let dy = isqrt(r * r - dx * dx) / 2;
+        put(edits: s, cx + dx, cy + dy, c);
+        put(edits: s, cx + dx, cy - dy, c);
+        dx = dx + 1;
+    }
+    return;
+}
+
+## A filled ellipse.
+safe func ellipse(edits s: Screen, cx: int, cy: int, rx: int, ry: int, c: int): void {
+    var dy = 0 - ry;
+    while (dy <= ry) {
+        let w = (rx * isqrt(ry * ry - dy * dy)) / ry;
+        fill(edits: s, cx - w, cy + dy, w * 2 + 1, 1, c);
+        dy = dy + 1;
+    }
+    return;
+}
+
+## Hattie's tries, as little faces.
+safe func drawFace(edits s: Screen, x: int, y: int, live: bool): void {
+    var rows: list[string] = [];
+    rows.push("..dd....fff.");
+    rows.push(".pppppppfyf.");
+    rows.push(".pkwppwkpff.");
+    rows.push(".pppppppp...");
+    rows.push("pppppppppp..");
+    rows.push("ppkppppkpp..");
+    rows.push(".pppppppp...");
+    var r = 0;
+    while (r < 7) {
+        if (live) { spRow(edits: s, rows[r], x, y + r, 1, false); }
+        else { spRowC(edits: s, rows[r], x, y + r, 1, false, rgb(95, 70, 55)); }
+        r = r + 1;
+    }
+    return;
+}
+
+# --- the scenery and the traffic ----------------------------------------------------------------------------------------
+
+## A box `w` x `h` at `lx` from the back of an object facing right (`right`) or left.
+safe func fv(edits s: Screen, x0: int, len: int, right: bool, lx: int, y: int, w: int, h: int, c: int): void {
+    var ax = x0 + len - lx - w;
+    if (right) { ax = x0 + lx; }
+    fill(edits: s, ax, y, w, h, c);
+    return;
+}
+
+safe func drawJeep(edits s: Screen, x: int, y: int, right: bool, tint: int): void {
+    let k = pal(107);
+    var body = pal(104);
+    if (tint == 1) { body = rgb(235, 140, 50); }
+    if (tint == 2) { body = rgb(150, 170, 80); }
+    let stripe = pal(78);
+    fv(edits: s, x, 24, right, 3, y + 1, 5, 3, k);
+    fv(edits: s, x, 24, right, 16, y + 1, 5, 3, k);
+    fv(edits: s, x, 24, right, 3, y + 12, 5, 3, k);
+    fv(edits: s, x, 24, right, 16, y + 12, 5, 3, k);
+    fv(edits: s, x, 24, right, 1, y + 3, 22, 10, body);
+    fv(edits: s, x, 24, right, 0, y + 6, 2, 4, k);
+    # tiger stripes
+    fv(edits: s, x, 24, right, 4, y + 3, 2, 3, stripe);
+    fv(edits: s, x, 24, right, 5, y + 6, 2, 4, stripe);
+    fv(edits: s, x, 24, right, 4, y + 10, 2, 3, stripe);
+    fv(edits: s, x, 24, right, 10, y + 3, 2, 3, stripe);
+    fv(edits: s, x, 24, right, 11, y + 6, 2, 4, stripe);
+    fv(edits: s, x, 24, right, 10, y + 10, 2, 3, stripe);
+    fv(edits: s, x, 24, right, 15, y + 4, 2, 8, pal(99));
+    fv(edits: s, x, 24, right, 18, y + 4, 4, 8, dim(body, 85));
+    fv(edits: s, x, 24, right, 22, y + 4, 1, 2, pal(121));
+    fv(edits: s, x, 24, right, 22, y + 10, 1, 2, pal(121));
+    return;
+}
+
+safe func drawTruck(edits s: Screen, x: int, y: int, right: bool): void {
+    let k = pal(107);
+    let olive = pal(117);
+    var j = 0;
+    while (j < 4) {
+        let lx = 4 + j * 11;
+        fv(edits: s, x, 48, right, lx, y + 1, 5, 2, k);
+        fv(edits: s, x, 48, right, lx, y + 13, 5, 2, k);
+        j = j + 1;
+    }
+    fv(edits: s, x, 48, right, 0, y + 2, 34, 12, olive);
+    j = 1;
+    while (j < 6) {
+        fv(edits: s, x, 48, right, j * 6, y + 2, 1, 12, dim(olive, 70));
+        j = j + 1;
+    }
+    fv(edits: s, x, 48, right, 0, y + 7, 34, 2, rgb(160, 180, 90));
+    fv(edits: s, x, 48, right, 2, y + 4, 4, 3, pal(110));
+    fv(edits: s, x, 48, right, 26, y + 9, 5, 3, pal(110));
+    fv(edits: s, x, 48, right, 34, y + 6, 3, 4, pal(76));
+    fv(edits: s, x, 48, right, 37, y + 3, 11, 10, pal(114));
+    fv(edits: s, x, 48, right, 38, y + 5, 4, 6, rgb(250, 110, 90));
+    fv(edits: s, x, 48, right, 43, y + 4, 2, 8, pal(99));
+    fv(edits: s, x, 48, right, 47, y + 4, 1, 2, pal(121));
+    fv(edits: s, x, 48, right, 47, y + 10, 1, 2, pal(121));
+    return;
+}
+
+safe func drawBus(edits s: Screen, x: int, y: int, right: bool): void {
+    let k = pal(107);
+    let w = pal(119);
+    fv(edits: s, x, 32, right, 4, y + 1, 5, 2, k);
+    fv(edits: s, x, 32, right, 23, y + 1, 5, 2, k);
+    fv(edits: s, x, 32, right, 4, y + 13, 5, 2, k);
+    fv(edits: s, x, 32, right, 23, y + 13, 5, 2, k);
+    fv(edits: s, x, 32, right, 0, y + 2, 32, 12, w);
+    var j = 0;
+    while (j < 5) {
+        let lx = 2 + j * 5;
+        fv(edits: s, x, 32, right, lx, y + 2, 2, 4, k);
+        fv(edits: s, x, 32, right, lx + 1, y + 6, 2, 4, k);
+        fv(edits: s, x, 32, right, lx, y + 10, 2, 4, k);
+        j = j + 1;
+    }
+    fv(edits: s, x, 32, right, 9, y + 5, 12, 6, pal(108));
+    fv(edits: s, x, 32, right, 10, y + 6, 10, 4, rgb(225, 225, 235));
+    fv(edits: s, x, 32, right, 28, y + 3, 2, 10, pal(99));
+    fv(edits: s, x, 32, right, 31, y + 3, 1, 2, pal(121));
+    fv(edits: s, x, 32, right, 31, y + 11, 1, 2, pal(121));
+    return;
+}
+
+safe func drawBike(edits s: Screen, x: int, y: int, right: bool): void {
+    let k = pal(107);
+    fv(edits: s, x, 16, right, 0, y + 7, 4, 2, k);
+    fv(edits: s, x, 16, right, 12, y + 7, 4, 2, k);
+    fv(edits: s, x, 16, right, 3, y + 6, 10, 4, pal(114));
+    fv(edits: s, x, 16, right, 5, y + 4, 4, 8, pal(98));
+    fv(edits: s, x, 16, right, 8, y + 5, 4, 6, pal(121));
+    fv(edits: s, x, 16, right, 11, y + 6, 1, 4, k);
+    fv(edits: s, x, 16, right, 13, y + 3, 1, 10, pal(76));
+    return;
+}
+
+safe func drawLog(edits s: Screen, x: int, y: int, len: int): void {
+    let bark = pal(110);
+    let dark = pal(78);
+    fill(edits: s, x + 1, y + 2, len - 2, 12, bark);
+    fill(edits: s, x + 2, y + 3, len - 4, 2, rgb(180, 130, 75));
+    fill(edits: s, x + 1, y + 12, len - 2, 2, dark);
+    var k = 6;
+    while (k < len - 8) {
+        fill(edits: s, x + k, y + 6 + (k / 9) % 3, 5, 1, dark);
+        k = k + 9;
+    }
+    # cut ends with rings
+    fill(edits: s, x, y + 3, 3, 10, pal(115));
+    fill(edits: s, x + len - 3, y + 3, 3, 10, pal(115));
+    fill(edits: s, x + 1, y + 7, 1, 2, dark);
+    fill(edits: s, x + len - 2, y + 7, 1, 2, dark);
+    # a leafy twig
+    if (len >= 60) {
+        fill(edits: s, x + len / 2, y, 1, 3, dark);
+        fill(edits: s, x + len / 2 - 2, y - 1, 3, 2, pal(103));
+    }
+    return;
+}
+
+safe func drawCroc(edits s: Screen, x: int, y: int, right: bool, phase: int, t: int): void {
+    let len = 48;
+    if (phase == 2) {
+        # under: only ripples and a pair of eyes
+        let rip = rgb(110, 170, 235);
+        fv(edits: s, x, len, right, 6, y + 7, 30, 1, rip);
+        fv(edits: s, x, len, right, 14, y + 4, 14, 1, rip);
+        fv(edits: s, x, len, right, 14, y + 11, 14, 1, rip);
+        if ((t / 10) % 2 == 0) {
+            fv(edits: s, x, len, right, 36, y + 5, 2, 2, pal(121));
+            fv(edits: s, x, len, right, 36, y + 9, 2, 2, pal(121));
+        }
+        return;
+    }
+    var body = rgb(60, 130, 55);
+    var scute = rgb(120, 185, 80);
+    if (phase == 1 and (t / 6) % 2 == 0) {
+        body = rgb(45, 100, 120);
+        scute = rgb(80, 140, 150);
+    }
+    if (phase == 3) {
+        body = rgb(45, 100, 120);
+        scute = rgb(70, 125, 140);
+    }
+    fv(edits: s, x, len, right, 0, y + 7, 6, 2, body);
+    fv(edits: s, x, len, right, 6, y + 6, 6, 4, body);
+    fv(edits: s, x, len, right, 14, y + 1, 3, 3, body);
+    fv(edits: s, x, len, right, 14, y + 12, 3, 3, body);
+    fv(edits: s, x, len, right, 29, y + 1, 3, 3, body);
+    fv(edits: s, x, len, right, 29, y + 12, 3, 3, body);
+    fv(edits: s, x, len, right, 12, y + 3, 22, 10, body);
+    var j = 0;
+    while (j < 5) {
+        fv(edits: s, x, len, right, 14 + j * 4, y + 5, 2, 2, scute);
+        fv(edits: s, x, len, right, 14 + j * 4, y + 9, 2, 2, scute);
+        j = j + 1;
+    }
+    fv(edits: s, x, len, right, 8, y + 7, 2, 2, scute);
+    fv(edits: s, x, len, right, 34, y + 4, 8, 8, body);
+    fv(edits: s, x, len, right, 42, y + 5, 6, 6, body);
+    fv(edits: s, x, len, right, 35, y + 3, 3, 2, pal(121));
+    fv(edits: s, x, len, right, 35, y + 11, 3, 2, pal(121));
+    fv(edits: s, x, len, right, 36, y + 3, 1, 1, pal(107));
+    fv(edits: s, x, len, right, 36, y + 12, 1, 1, pal(107));
+    fv(edits: s, x, len, right, 46, y + 6, 1, 1, pal(107));
+    fv(edits: s, x, len, right, 46, y + 9, 1, 1, pal(107));
+    fv(edits: s, x, len, right, 43, y + 5, 1, 1, pal(119));
+    fv(edits: s, x, len, right, 45, y + 5, 1, 1, pal(119));
+    fv(edits: s, x, len, right, 43, y + 10, 1, 1, pal(119));
+    fv(edits: s, x, len, right, 45, y + 10, 1, 1, pal(119));
+    return;
+}
+
+safe func drawObj(edits s: Screen, reads m: DashGame, row: int, i: int, x: int): void {
+    let len = m.oLen[i];
+    if (x >= GW or x + len <= 0) { return; }
+    let y = rowY(row);
+    let right = m.spd[row] > 0;
+    let k = m.oKind[i];
+    if (k == K_JEEP) { drawJeep(edits: s, x, y, right, i % 3); }
+    if (k == K_TRUCK) { drawTruck(edits: s, x, y, right); }
+    if (k == K_BUS) { drawBus(edits: s, x, y, right); }
+    if (k == K_BIKE) { drawBike(edits: s, x, y, right); }
+    if (k == K_LOG) { drawLog(edits: s, x, y, len); }
+    if (k == K_CROC) { drawCroc(edits: s, x, y, right, crocPhase(m, i), m.t); }
+    return;
+}
+
+## Grass over rows y0..y0+h with tufts.
+safe func grass(edits s: Screen, y0: int, h: int, base: int, flowers: bool): void {
+    fill(edits: s, 0, y0, GW, h, base);
+    let tuft = dim(base, 70);
+    var y = y0;
+    while (y < y0 + h) {
+        var x = (y * 7) % 13;
+        while (x < GW) {
+            if (((x * 5 + y * 3) % 7) == 0) {
+                put(edits: s, x, y, tuft);
+                put(edits: s, x + 1, y - 1, tuft);
+                put(edits: s, x + 2, y, tuft);
+            } else if (flowers and ((x + y * 11) % 53) == 0) {
+                put(edits: s, x, y, pal(121));
+                put(edits: s, x + 1, y, pal(119));
+            }
+            x = x + 13;
+        }
+        y = y + 2;
+    }
+    return;
+}
+
+safe func drawScenery(edits s: Screen, reads m: DashGame): void {
+    # the top strip and the muddy far bank
+    fill(edits: s, 0, 0, GW, Y0, rgb(52, 34, 20));
+    let mud = rgb(125, 85, 45);
+    fill(edits: s, 0, rowY(0) - 2, GW, 18, mud);
+    var x = 0;
+    while (x < GW) {
+        if ((x * 7) % 5 == 0) { put(edits: s, x, rowY(0) + (x * 3) % 14, rgb(100, 65, 35)); }
+        x = x + 1;
+    }
+    # reeds between the wallows
+    var i = 0;
+    while (i <= NWAL) {
+        var bx = wallowX(i) - 22;
+        if (i == NWAL) { bx = GW - 4; }
+        var k = 0;
+        while (k < 3) {
+            let rx = bx - 3 + k * 3;
+            let rh = 6 + (k * 5 + i) % 5;
+            fill(edits: s, rx, rowY(0) + 14 - rh, 1, rh, pal(71));
+            fill(edits: s, rx, rowY(0) + 14 - rh, 1, 2, pal(110));
+            k = k + 1;
+        }
+        i = i + 1;
+    }
+    # the wallows
+    i = 0;
+    while (i < NWAL) {
+        let cx = wallowX(i);
+        let cy = rowY(0) + 8;
+        ellipse(edits: s, cx, cy, 12, 7, rgb(70, 42, 22));
+        ellipse(edits: s, cx, cy + 1, 10, 5, rgb(92, 58, 30));
+        fill(edits: s, cx - 5, cy - 3, 6, 1, rgb(140, 100, 65));
+        i = i + 1;
+    }
+    # the river
+    let water = rgb(40, 110, 200);
+    fill(edits: s, 0, rowY(1), GW, 80, water);
+    let crest = rgb(90, 160, 235);
+    var r = 1;
+    while (r <= 5) {
+        var w = 0;
+        while (w < 6) {
+            var wx = (w * 41 + r * 17 + (m.t * m.spd[r]) / 64) % GW;
+            if (wx < 0) { wx = wx + GW; }
+            fill(edits: s, wx, rowY(r) + 3 + (w * 5) % 10, 5, 1, crest);
+            w = w + 1;
+        }
+        r = r + 1;
+    }
+    fill(edits: s, 0, rowY(1), GW, 1, rgb(30, 80, 150));
+    # the middle bank
+    grass(edits: s, rowY(ROW_BANK), 16, rgb(95, 170, 60), true);
+    fill(edits: s, 0, rowY(ROW_BANK), GW, 1, rgb(160, 200, 110));
+    # the dusty road
+    let dust = rgb(200, 165, 112);
+    fill(edits: s, 0, rowY(7), GW, 64, dust);
+    let speck = rgb(180, 145, 95);
+    var y = rowY(7);
+    while (y < rowY(11)) {
+        x = (y * 5) % 11;
+        while (x < GW) {
+            put(edits: s, x, y, speck);
+            x = x + 11 + (y % 3);
+        }
+        y = y + 2;
+    }
+    r = 8;
+    while (r <= 10) {
+        x = 0;
+        while (x < GW) {
+            fill(edits: s, x, rowY(r) - 1, 8, 1, rgb(232, 210, 160));
+            x = x + 16;
+        }
+        r = r + 1;
+    }
+    fill(edits: s, 0, rowY(7), GW, 1, rgb(150, 120, 80));
+    fill(edits: s, 0, rowY(11) - 1, GW, 1, rgb(150, 120, 80));
+    # the start strip and the grass below
+    grass(edits: s, rowY(ROW_START), GH - rowY(ROW_START), rgb(105, 180, 65), false);
+    fill(edits: s, 0, rowY(ROW_START) + 16, GW, 1, rgb(80, 145, 50));
+    return;
+}
+
+# --- the screen -------------------------------------------------------------------------------------------------------
+
+safe func drawWallowHatties(edits s: Screen, reads m: DashGame): void {
+    var i = 0;
+    while (i < NWAL) {
+        if (m.filled[i] != 0) {
+            let cx = wallowX(i);
+            var y = rowY(0) - 1;
+            if (m.st == S_WIN and ((m.stT / 8 + i) % 2) == 0) { y = y - 2; }
+            var flop = m.st == S_FLOP or m.st == S_WIN;
+            if (flop and i == m.lastWal and m.stT < 10) { y = y - 6 + m.stT / 2; }
+            drawHattie(edits: s, cx - 8, y, P_UP, true, 9);
+            fill(edits: s, cx - 9, rowY(0) + 8, 19, 2, rgb(70, 42, 22));
+            fill(edits: s, cx - 7, rowY(0) + 10, 15, 1, rgb(92, 58, 30));
+            # mud flying as she flops in
+            if (flop and i == m.lastWal and m.stT < 30) {
+                var k = 0;
+                while (k < 8) {
+                    let px = cx + (ringDx(k) * m.stT) / 5;
+                    let py = rowY(0) + 8 + (ringDy(k) * m.stT) / 6 - (m.stT * (30 - m.stT)) / 60;
+                    fill(edits: s, px, py, 2, 2, rgb(95, 60, 30));
+                    k = k + 1;
+                }
+            }
+        }
+        i = i + 1;
+    }
+    return;
+}
+
+safe func drawDeath(edits s: Screen, reads m: DashGame): void {
+    let x = m.deathX;
+    let y = rowY(m.deathRow);
+    let t = m.stT;
+    if (m.death == D_SPLASH) {
+        let cx = x + 8;
+        let cy = y + 8;
+        if (t < 6) { ellipse(edits: s, cx, cy, 9 - t, 5 - t / 2, pal(119)); }
+        if (t < 40) {
+            drawRing(edits: s, cx, cy, 3 + t / 3, pal(119));
+            if (t > 8) { drawRing(edits: s, cx, cy, t / 3 - 1, rgb(150, 200, 245)); }
+        }
+        if (t < 30) {
+            var k = 0;
+            while (k < 6) {
+                let vx = k * 2 - 5;
+                let px = cx + (vx * t) / 5;
+                let py = cy - ((t * (30 - t)) * (2 + k % 3)) / 90;
+                fill(edits: s, px, py, 2, 2, pal(99));
+                k = k + 1;
+            }
+            # her ears and snout going under
+            if (t < 12) {
+                fill(edits: s, cx - 5, cy - 2 + t / 3, 3, 2, pal(100));
+                fill(edits: s, cx + 3, cy - 2 + t / 3, 3, 2, pal(100));
+            }
+        } else {
+            # the joke: all that is left is her flower, bobbing, and a few bubbles
+            let bob = (t / 8) % 2;
+            fill(edits: s, cx - 1, cy - 2 + bob, 3, 3, pal(102));
+            put(edits: s, cx, cy - 1 + bob, pal(121));
+            fill(edits: s, cx + 1, cy + 1 + bob, 2, 1, pal(103));
+            put(edits: s, cx - 4, cy - (t - 30) / 4, pal(119));
+            put(edits: s, cx + 5, cy + 2 - (t - 30) / 5, pal(119));
+        }
+        return;
+    }
+    if (m.death == D_FLAT and t < 34) {
+        drawPancake(edits: s, x, y);
+        return;
+    }
+    # popped back up (or bumped on the bank, or out of time): dizzy
+    var up = 0;
+    if (m.death == D_FLAT and t < 40) { up = 3; }
+    drawHattie(edits: s, x, y - up, P_DOWN, false, 16);
+    drawDizzy(edits: s, x + 8, y + 2, t);
+    return;
+}
+
+pub safe func dashDraw(edits m: DashGame, edits s: Screen): void {
+    drawScenery(edits: s, m);
+    drawWallowHatties(edits: s, m);
+    # the lanes
+    var r = 1;
+    while (r <= 10) {
+        var k = 0;
+        while (k < m.nob[r]) {
+            let i = r * NOB + k;
+            let ox = objX(m, r, i);
+            drawObj(edits: s, m, r, i, ox);
+            drawObj(edits: s, m, r, i, ox - RING);
+            k = k + 1;
+        }
+        r = r + 1;
+    }
+    # Hattie
+    if (m.st == S_DIE) {
+        drawDeath(edits: s, m);
+    } else if (m.st == S_PLAY or m.st == S_READY or m.st == S_RESPAWN) {
+        let blink = (m.st == S_READY or m.st == S_RESPAWN) and (m.stT / 6) % 2 == 1;
+        if (not blink) {
+            let x = drawX(m);
+            var y = drawY(m);
+            if (m.hopT > 0) {
+                ellipse(edits: s, x + 8, y + 9, 6, 3, rgb(30, 30, 30));
+                y = y - (m.hopT * (HOP_T - m.hopT)) / 3;
+            }
+            drawHattie(edits: s, x, y, m.face, false, 16);
+        }
+    }
+    # the strip under the bar: tries, wallows, level
+    text(edits: s, "TRIES", 4, 17, rgb(240, 220, 190), 1);
+    var i = 0;
+    while (i < 3) {
+        drawFace(edits: s, 36 + i * 14, 17, i < m.tries);
+        i = i + 1;
+    }
+    text(edits: s, "WALLOWS " + m.nfilled.to_string() + "/5", 96, 17, rgb(240, 220, 190), 1);
+    text(edits: s, "LV " + m.level.to_string(), 182, 17, rgb(255, 225, 60), 1);
+    # the clock
+    let ty = 228;
+    text(edits: s, "TIME", 6, ty, rgb(255, 255, 255), 1);
+    fill(edits: s, 35, ty - 1, 182, 9, rgb(30, 60, 20));
+    var tw = (180 * m.timeLeft) / TIME_T;
+    if (tw < 0) { tw = 0; }
+    var tc = rgb(120, 230, 90);
+    if (m.timeLeft < 600) { tc = rgb(255, 210, 60); }
+    if (m.timeLeft < 300 and (m.t / 8) % 2 == 0) { tc = rgb(255, 80, 60); }
+    if (m.timeLeft < 300 and (m.t / 8) % 2 == 1) { tc = rgb(200, 40, 30); }
+    fill(edits: s, 36, ty, tw, 7, tc);
+    # messages
+    var msg = "";
+    var mc = rgb(255, 255, 255);
+    if (m.st == S_READY) {
+        fill(edits: s, 60, rowY(ROW_BANK) - 1, GW - 120, 18, rgb(20, 40, 15));
+        textC(edits: s, "READY!", rowY(ROW_BANK) + 1, rgb(255, 225, 60), 2);
+        msg = "ONE HOP PER ARROW PRESS";
+    } else if (m.st == S_DIE) {
+        mc = rgb(255, 140, 120);
+        if (m.death == D_FLAT) { msg = "FLATTENED!"; }
+        if (m.death == D_SPLASH) { msg = "SPLASH! HIPPOS CAN'T SWIM!"; }
+        if (m.death == D_BANK) { msg = "OOF! MISSED THE WALLOW"; }
+        if (m.death == D_FULL) { msg = "THAT WALLOW IS TAKEN!"; }
+        if (m.death == D_TIME) { msg = "TIME UP!"; }
+        if (m.tries <= 0 and m.stT > 40) { msg = "NO TRIES LEFT!"; }
+    } else if (m.st == S_FLOP) {
+        mc = rgb(255, 225, 60);
+        msg = "SPLOOSH! +200";
+    } else if (m.st == S_WIN) {
+        mc = rgb(120, 240, 120);
+        msg = "HOORAY! ALL FIVE WALLOWS!";
+    }
+    if (msg.length() > 0) {
+        fill(edits: s, 0, 240, GW, 11, rgb(30, 60, 20));
+        textC(edits: s, msg, 242, mc, 1);
+    }
+    return;
 }
