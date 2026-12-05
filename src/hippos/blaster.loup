@@ -1,39 +1,1245 @@
 @mode(host.native)
 
-# blaster — bonus game B_BLASTER (see bonus.loup). A STUB until the real game lands: Space wins, Down loses.
+# blaster — bonus game B_BLASTER (see bonus.loup): MUD BLASTER, a fixed shooter in a melon patch at sunrise.
+#
+# Seen from behind and below, Hattie stands at the foot of the patch with a big mud blaster pointed at the sky and
+# slides left and right; Space fires a mud ball upward (two at most in the air). Overhead a flock of crop-raiding
+# birds (plump yellow weavers, and big-beaked hornbills that take two hits) flaps in a loose, wavy V that drifts side
+# to side and slowly sinks. Every few seconds one or two birds peel off and swoop at her in a curve, dropping seeds,
+# then loop back up to the flock or dive off the bottom and come back in at the top. Three melons are her cover; seeds
+# and mud chew them away. She has three hearts; a seed or a bird costs one, with a short blink of safety after.
+# Win: blast every bird (50 a weaver, 150 a hornbill, double while it swoops). Lose: no hearts left, or the flock
+# sinks down to the melons. Each level brings more birds, faster swoops and more seeds.
 
-from hippos.arcade import (Screen, GW, GH, rgb, fill, clear, textC);
-from hippos.bonus import (Pad, Fx, fxPush, BONUS_RUN, BONUS_WON, BONUS_LOST, P_DOWN, BX_GOAL, B_BLASTER, bonusName);
+from hippos.arcade import (Screen, GW, GH, rgb, dim, put, fill, clear, disc, text, textC);
+from hippos.bonus import (Pad, Fx, fxPush, BONUS_RUN, BONUS_WON, BONUS_LOST, HUD_H, P_LEFT, P_RIGHT, BX_SHOOT,
+    BX_HIT, BX_BOOM, BX_GOAL, spRow, spRowC, boxHit, lcg, lcgBelow);
+
+# round states
+const S_READY: int = 0;
+const S_PLAY: int = 1;
+const S_WIN: int = 2;
+const S_LOSE: int = 3;
+const READY_T: int = 60;
+const END_T: int = 80;
+
+# bird states and swoop phases
+const B_DEAD: int = 0;
+const B_FLOCK: int = 1;
+const B_SWOOP: int = 2;
+const PH_OUT: int = 0;
+const PH_DIVE: int = 1;
+const PH_UP: int = 2;
+const PH_HOME: int = 3;
+
+const MAXB: int = 32;
+const MAXSEED: int = 16;
+const MAXPART: int = 96;
+const MAXPOP: int = 6;
+
+# the field
+const HAT_Y: int = 232;
+const MEL_Y: int = 198;
+const MEL_CW: int = 14;
+const MEL_CH: int = 7;
+const MEL_N: int = 98;
+const HORIZON: int = 176;
+const INV_T: int = 90;
 
 pub unique class BlasterGame {
     pub var fx: Fx = Fx();
     pub var t: int = 0;
     pub var level: int = 1;
     pub var score: int = 0;
+    pub var rs: int = 1;
+    pub var state: int = 0;
+    pub var stateT: int = 0;
+    pub var loseWhy: int = 0;
+    # Hattie (x in x16 fixed point, her centre)
+    pub var hx: int = 1792;
+    pub var hearts: int = 3;
+    pub var inv: int = 0;
+    pub var cool: int = 0;
+    pub var flash: int = 0;
+    # mud balls (x16)
+    pub var mx: buffer[int, 2];
+    pub var my: buffer[int, 2];
+    pub var ma: buffer[int, 2];
+    # the flock: formation centre (x16), drift, sinking
+    pub var cols: int = 6;
+    pub var rows: int = 3;
+    pub var fx16: int = 1792;
+    pub var fy16: int = 544;
+    pub var fdir: int = 1;
+    pub var sinkAcc: int = 0;
+    pub var nBirds: int = 0;
+    pub var alive: int = 0;
+    pub var swoopT: int = 0;
+    pub var seedT: int = 0;
+    # birds (positions are centres, x16)
+    pub var bs: buffer[int, 32];
+    pub var bk: buffer[int, 32];
+    pub var bc: buffer[int, 32];
+    pub var br: buffer[int, 32];
+    pub var bx: buffer[int, 32];
+    pub var by: buffer[int, 32];
+    pub var bhp: buffer[int, 32];
+    pub var bfl: buffer[int, 32];
+    pub var bph: buffer[int, 32];
+    pub var bpt: buffer[int, 32];
+    pub var bh: buffer[int, 32];
+    pub var bd: buffer[int, 32];
+    pub var bv: buffer[int, 32];
+    pub var bly: buffer[int, 32];
+    pub var bseeds: buffer[int, 32];
+    # seeds (x16)
+    pub var sx: buffer[int, 16];
+    pub var sy: buffer[int, 16];
+    pub var svx: buffer[int, 16];
+    pub var sa: buffer[int, 16];
+    # the three melons: cells 1 whole, 2 chewed to the red, 0 gone
+    pub var mel: buffer[int, 294];
+    # feathers, splats and confetti (x16)
+    pub var qx: buffer[int, 96];
+    pub var qy: buffer[int, 96];
+    pub var qvx: buffer[int, 96];
+    pub var qvy: buffer[int, 96];
+    pub var ql: buffer[int, 96];
+    pub var qc: buffer[int, 96];
+    pub var qg: buffer[int, 96];
+    pub var qNext: int = 0;
+    # score pop-ups
+    pub var ux: buffer[int, 6];
+    pub var uy: buffer[int, 6];
+    pub var uv: buffer[int, 6];
+    pub var ut: buffer[int, 6];
+    pub var uNext: int = 0;
+}
+
+# --- small helpers ---------------------------------------------------------------------------------------------------
+
+func iabs(v: int): int {
+    if (v < 0) { return 0 - v; }
+    return v;
+}
+
+func imin(a: int, b: int): int {
+    if (a < b) { return a; }
+    return b;
+}
+
+func imax(a: int, b: int): int {
+    if (a > b) { return a; }
+    return b;
+}
+
+func clampi(v: int, lo: int, hi: int): int {
+    if (v < lo) { return lo; }
+    if (v > hi) { return hi; }
+    return v;
+}
+
+safe func rnd(edits m: BlasterGame, n: int): int {
+    m.rs = lcg(m.rs);
+    return lcgBelow(m.rs, n);
+}
+
+## sin over a quarter turn (k = 0..16 of 64 steps), times 64.
+func q16(k: int): int {
+    if (k <= 0) { return 0; }
+    if (k == 1) { return 6; }
+    if (k == 2) { return 12; }
+    if (k == 3) { return 19; }
+    if (k == 4) { return 24; }
+    if (k == 5) { return 30; }
+    if (k == 6) { return 36; }
+    if (k == 7) { return 41; }
+    if (k == 8) { return 45; }
+    if (k == 9) { return 49; }
+    if (k == 10) { return 53; }
+    if (k == 11) { return 56; }
+    if (k == 12) { return 59; }
+    if (k == 13) { return 61; }
+    if (k == 14) { return 63; }
+    return 64;
+}
+
+func qsin(r: int): int {
+    let k = r / 4;
+    let f = r % 4;
+    return q16(k) + ((q16(k + 1) - q16(k)) * f) / 4;
+}
+
+## sin of angle a (256 to the turn), times 64; positive is down the screen.
+func sn(a: int): int {
+    let b = ((a % 256) + 256) % 256;
+    let q = b / 64;
+    let r = b % 64;
+    if (q == 0) { return qsin(r); }
+    if (q == 1) { return qsin(64 - r); }
+    if (q == 2) { return 0 - qsin(r); }
+    return 0 - qsin(64 - r);
+}
+
+func cs(a: int): int {
+    return sn(a + 64);
+}
+
+# --- the flock's layout ----------------------------------------------------------------------------------------------
+
+func birdW(k: int): int {
+    if (k == 1) { return 15; }
+    return 13;
+}
+
+func birdH(k: int): int {
+    if (k == 1) { return 10; }
+    return 8;
+}
+
+## Where bird i's place in the flock is (px, centre): a loose V that points down, with a wave through it.
+func slotX(reads m: BlasterGame, i: int): int {
+    return m.fx16 / 16 + (2 * m.bc[i] - (m.cols - 1)) * 10;
+}
+
+func slotY(reads m: BlasterGame, i: int): int {
+    let a = iabs(2 * m.bc[i] - (m.cols - 1));
+    let vee = (m.cols - 1 - a) * 2;
+    let wave = (sn(m.t * 2 + m.bc[i] * 48 + m.br[i] * 20) * 3) / 64;
+    return m.fy16 / 16 + m.br[i] * 16 + vee + wave;
+}
+
+# --- particles and pop-ups ------------------------------------------------------------------------------------------
+
+## n bits at (x, y) px in colour c; grav 1 for falling feathers, 2 for heavier splats.
+safe func burst(edits m: BlasterGame, x: int, y: int, c: int, n: int, grav: int): void {
+    var i = 0;
+    while (i < n) {
+        let k = m.qNext;
+        m.qNext = (m.qNext + 1) % MAXPART;
+        m.qx[k] = x * 16;
+        m.qy[k] = y * 16;
+        m.qvx[k] = rnd(edits: m, 49) - 24;
+        m.qvy[k] = rnd(edits: m, 40) - 30;
+        m.ql[k] = 30 + rnd(edits: m, 30);
+        m.qc[k] = c;
+        m.qg[k] = grav;
+        i = i + 1;
+    }
+    return;
+}
+
+safe func popup(edits m: BlasterGame, x: int, y: int, v: int): void {
+    let k = m.uNext;
+    m.uNext = (m.uNext + 1) % MAXPOP;
+    m.ux[k] = x;
+    m.uy[k] = y;
+    m.uv[k] = v;
+    m.ut[k] = 45;
+    return;
+}
+
+safe func updateParts(edits m: BlasterGame): void {
+    var k = 0;
+    while (k < MAXPART) {
+        if (m.ql[k] > 0) {
+            m.ql[k] = m.ql[k] - 1;
+            m.qx[k] = m.qx[k] + m.qvx[k];
+            m.qy[k] = m.qy[k] + m.qvy[k];
+            if (m.qg[k] == 1) {
+                # feathers: drift down and sway
+                if (m.qvy[k] < 10) { m.qvy[k] = m.qvy[k] + 1; }
+                m.qvx[k] = (m.qvx[k] * 7) / 8 + sn(m.ql[k] * 16 + k * 40) / 16;
+            } else {
+                m.qvy[k] = m.qvy[k] + 2;
+                m.qvx[k] = (m.qvx[k] * 15) / 16;
+            }
+        }
+        k = k + 1;
+    }
+    var u = 0;
+    while (u < MAXPOP) {
+        if (m.ut[u] > 0) {
+            m.ut[u] = m.ut[u] - 1;
+            if (m.ut[u] % 3 == 0) { m.uy[u] = m.uy[u] - 1; }
+        }
+        u = u + 1;
+    }
+    return;
+}
+
+# --- starting a round -------------------------------------------------------------------------------------------------
+
+safe func melonsInit(edits m: BlasterGame): void {
+    var mi = 0;
+    while (mi < 3) {
+        var cy = 0;
+        while (cy < MEL_CH) {
+            var cx = 0;
+            while (cx < MEL_CW) {
+                let dx = 2 * cx - 13;
+                let dy = 2 * cy - 6;
+                var v = 0;
+                if (dx * dx * 49 + dy * dy * 196 <= 9800) { v = 1; }
+                m.mel[mi * MEL_N + cy * MEL_CW + cx] = v;
+                cx = cx + 1;
+            }
+            cy = cy + 1;
+        }
+        mi = mi + 1;
+    }
+    return;
 }
 
 pub safe func blasterStart(edits m: BlasterGame, seed: int, level: int): void {
     m.t = 0;
     m.level = level;
+    if (m.level < 1) { m.level = 1; }
     m.score = 0;
+    m.rs = seed % 2147483647;
+    if (m.rs <= 0) { m.rs = 7919; }
+    m.state = S_READY;
+    m.stateT = 0;
+    m.loseWhy = 0;
+    m.fx.n = 0;
+    m.hx = 112 * 16;
+    m.hearts = 3;
+    m.inv = 0;
+    m.cool = 0;
+    m.flash = 0;
+    m.ma[0] = 0;
+    m.ma[1] = 0;
+    # the flock: 6 x 3 at level 1, wider and deeper later
+    m.cols = imin(8, 5 + m.level);
+    m.rows = 3;
+    if (m.level >= 3) { m.rows = 4; }
+    m.fx16 = 112 * 16;
+    m.fy16 = 34 * 16;
+    m.fdir = 1;
+    if (rnd(edits: m, 2) == 0) { m.fdir = -1; }
+    m.sinkAcc = 0;
+    var i = 0;
+    while (i < MAXB) {
+        m.bs[i] = B_DEAD;
+        i = i + 1;
+    }
+    var n = 0;
+    var r = 0;
+    while (r < m.rows) {
+        var c = 0;
+        while (c < m.cols) {
+            m.bs[n] = B_FLOCK;
+            m.bc[n] = c;
+            m.br[n] = r;
+            m.bk[n] = 0;
+            # hornbills ride along the top row, every other place
+            if (r == 0 and c % 2 == 1) { m.bk[n] = 1; }
+            m.bhp[n] = 1;
+            if (m.bk[n] == 1) { m.bhp[n] = 2; }
+            m.bfl[n] = 0;
+            m.bseeds[n] = 0;
+            n = n + 1;
+            c = c + 1;
+        }
+        r = r + 1;
+    }
+    m.nBirds = n;
+    m.alive = n;
+    i = 0;
+    while (i < n) {
+        m.bx[i] = slotX(m, i) * 16;
+        m.by[i] = slotY(m, i) * 16;
+        i = i + 1;
+    }
+    m.swoopT = 200;
+    m.seedT = 120;
+    i = 0;
+    while (i < MAXSEED) {
+        m.sa[i] = 0;
+        i = i + 1;
+    }
+    i = 0;
+    while (i < MAXPART) {
+        m.ql[i] = 0;
+        i = i + 1;
+    }
+    i = 0;
+    while (i < MAXPOP) {
+        m.ut[i] = 0;
+        i = i + 1;
+    }
+    melonsInit(edits: m);
     return;
 }
 
+# --- melons ----------------------------------------------------------------------------------------------------------
+
+func melonLeft(mi: int): int {
+    return 40 + mi * 72 - MEL_CW;
+}
+
+## The index of the melon cell under (x, y) px if any of it is left there, else -1.
+func melonAt(reads m: BlasterGame, x: int, y: int): int {
+    if (y < MEL_Y or y >= MEL_Y + MEL_CH * 2) { return -1; }
+    var mi = 0;
+    while (mi < 3) {
+        let ox = melonLeft(mi);
+        if (x >= ox and x < ox + MEL_CW * 2) {
+            let idx = mi * MEL_N + ((y - MEL_Y) / 2) * MEL_CW + (x - ox) / 2;
+            if (m.mel[idx] > 0) { return idx; }
+            return -1;
+        }
+        mi = mi + 1;
+    }
+    return -1;
+}
+
+safe func chewCell(edits m: BlasterGame, idx: int): void {
+    if (m.mel[idx] > 0) { m.mel[idx] = m.mel[idx] - 1; }
+    return;
+}
+
+## A bite out of the melon around cell idx: the cell itself, and some of its neighbours.
+safe func chew(edits m: BlasterGame, idx: int, power: int): void {
+    let mi = idx / MEL_N;
+    let cell = idx % MEL_N;
+    let cx = cell % MEL_CW;
+    let cy = cell / MEL_CW;
+    chewCell(edits: m, idx);
+    var dy = -1;
+    while (dy <= 1) {
+        var dx = -1;
+        while (dx <= 1) {
+            let nx = cx + dx;
+            let ny = cy + dy;
+            if (nx >= 0 and ny >= 0 and nx < MEL_CW and ny < MEL_CH and (dx != 0 or dy != 0)) {
+                if (rnd(edits: m, 4) < power) { chewCell(edits: m, mi * MEL_N + ny * MEL_CW + nx); }
+            }
+            dx = dx + 1;
+        }
+        dy = dy + 1;
+    }
+    burst(edits: m, melonLeft(mi) + cx * 2, MEL_Y + cy * 2, rgb(230, 60, 70), 3, 2);
+    burst(edits: m, melonLeft(mi) + cx * 2, MEL_Y + cy * 2, rgb(80, 180, 60), 2, 2);
+    return;
+}
+
+# --- Hattie getting hurt ---------------------------------------------------------------------------------------------
+
+func hatBox(reads m: BlasterGame, x: int, y: int, w: int, h: int): bool {
+    return boxHit(m.hx / 16 - 7, HAT_Y + 4, 14, 16, x, y, w, h);
+}
+
+safe func hurt(edits m: BlasterGame): void {
+    if (m.inv > 0 or m.state != S_PLAY) { return; }
+    m.hearts = m.hearts - 1;
+    m.inv = INV_T;
+    fxPush(edits: m.fx, BX_BOOM);
+    burst(edits: m, m.hx / 16, HAT_Y + 8, rgb(255, 150, 190), 8, 2);
+    burst(edits: m, m.hx / 16, HAT_Y + 6, rgb(255, 225, 60), 4, 2);
+    if (m.hearts <= 0) {
+        m.hearts = 0;
+        m.state = S_LOSE;
+        m.stateT = 0;
+        m.loseWhy = 0;
+    }
+    return;
+}
+
+# --- birds -----------------------------------------------------------------------------------------------------------
+
+## Bird i is blasted: feathers, points (double when it was swooping), a pop-up.
+safe func killBird(edits m: BlasterGame, i: int, scored: bool): void {
+    let x = m.bx[i] / 16;
+    let y = m.by[i] / 16;
+    var c = rgb(255, 215, 50);
+    if (m.bk[i] == 1) { c = rgb(30, 25, 30); }
+    burst(edits: m, x, y, c, 10, 1);
+    if (m.bk[i] == 1) { burst(edits: m, x, y, rgb(250, 250, 250), 5, 1); }
+    else { burst(edits: m, x, y, rgb(120, 140, 60), 4, 1); }
+    if (scored) {
+        var pts = 50;
+        if (m.bk[i] == 1) { pts = 150; }
+        if (m.bs[i] == B_SWOOP) { pts = pts * 2; }
+        m.score = m.score + pts;
+        popup(edits: m, x, y - 4, pts);
+    }
+    m.bs[i] = B_DEAD;
+    m.alive = m.alive - 1;
+    return;
+}
+
+safe func dropSeed(edits m: BlasterGame, x16: int, y16: int, vx: int): void {
+    let cap = imin(MAXSEED, 4 + 2 * m.level);
+    var live = 0;
+    var free = -1;
+    var k = 0;
+    while (k < MAXSEED) {
+        if (m.sa[k] != 0) { live = live + 1; } else if (free < 0) { free = k; }
+        k = k + 1;
+    }
+    if (free < 0 or live >= cap) { return; }
+    m.sa[free] = 1;
+    m.sx[free] = x16;
+    m.sy[free] = y16;
+    m.svx[free] = vx;
+    return;
+}
+
+func swoopSpeed(reads m: BlasterGame): int {
+    return 20 + 4 * m.level;
+}
+
+## Bird i peels off the flock: up and out to one side, round, and down at Hattie.
+safe func startSwoop(edits m: BlasterGame, i: int): void {
+    m.bs[i] = B_SWOOP;
+    m.bph[i] = PH_OUT;
+    m.bpt[i] = 0;
+    m.bh[i] = 192;
+    if (m.bx[i] < m.hx) { m.bd[i] = -1; } else { m.bd[i] = 1; }
+    if (rnd(edits: m, 3) == 0) { m.bd[i] = 0 - m.bd[i]; }
+    let y = m.by[i] / 16;
+    # half of them loop back up before the melons; the rest dive right through and come back in at the top
+    m.bv[i] = rnd(edits: m, 2);
+    if (y > 120) { m.bv[i] = 0; }
+    m.bly[i] = imax(y + 40, 128 + rnd(edits: m, 24));
+    if (m.bly[i] > 152) { m.bly[i] = 152; }
+    m.bseeds[i] = imin(4, m.level);
+    return;
+}
+
+safe func updateSwooper(edits m: BlasterGame, i: int): void {
+    let spd = swoopSpeed(m);
+    m.bpt[i] = m.bpt[i] + 1;
+    let ph = m.bph[i];
+    if (ph == PH_OUT) {
+        m.bh[i] = m.bh[i] + m.bd[i] * 4;
+        if (m.bpt[i] >= 32) {
+            m.bph[i] = PH_DIVE;
+            m.bpt[i] = 0;
+            m.bh[i] = 64;
+        }
+    } else if (ph == PH_DIVE) {
+        var want = 64;
+        let dx = m.hx - m.bx[i];
+        if (dx > 128) { want = 44; }
+        if (dx < -128) { want = 84; }
+        if (m.bh[i] < want) { m.bh[i] = m.bh[i] + 1; }
+        if (m.bh[i] > want) { m.bh[i] = m.bh[i] - 1; }
+        let y = m.by[i] / 16;
+        # seeds on the way down: one a stretch
+        if (m.bseeds[i] > 0 and y > 70 and m.bpt[i] % 24 == 12) {
+            m.bseeds[i] = m.bseeds[i] - 1;
+            dropSeed(edits: m, m.bx[i], m.by[i] + 64, (spd * cs(m.bh[i])) / 128);
+        }
+        if (m.bv[i] == 1 and y >= m.bly[i]) {
+            m.bph[i] = PH_UP;
+            m.bpt[i] = 0;
+            if (m.bh[i] < 64) { m.bd[i] = -1; } else { m.bd[i] = 1; }
+            if (m.bh[i] == 64) {
+                if (m.bx[i] < 112 * 16) { m.bd[i] = -1; } else { m.bd[i] = 1; }
+            }
+        }
+        if (y > GH + 10) {
+            m.by[i] = (HUD_H - 12) * 16;
+            m.bx[i] = slotX(m, i) * 16;
+            m.bph[i] = PH_HOME;
+            m.bpt[i] = 0;
+        }
+    } else if (ph == PH_UP) {
+        m.bh[i] = m.bh[i] + m.bd[i] * 4;
+        if (m.bpt[i] >= 32) {
+            m.bph[i] = PH_HOME;
+            m.bpt[i] = 0;
+        }
+    }
+    if (m.bph[i] == PH_HOME) {
+        let tx = slotX(m, i) * 16;
+        let ty = slotY(m, i) * 16;
+        let dx = tx - m.bx[i];
+        let dy = ty - m.by[i];
+        let st = spd + 4;
+        if (iabs(dx) <= st and iabs(dy) <= st) {
+            m.bs[i] = B_FLOCK;
+            m.bx[i] = tx;
+            m.by[i] = ty;
+        } else {
+            m.bx[i] = m.bx[i] + clampi(dx, 0 - st, st);
+            m.by[i] = m.by[i] + clampi(dy, 0 - st, st);
+        }
+        return;
+    }
+    m.bx[i] = m.bx[i] + (spd * cs(m.bh[i])) / 64;
+    m.by[i] = m.by[i] + (spd * sn(m.bh[i])) / 64;
+    # a swooper pecks through melons it flies into
+    let mc = melonAt(m, m.bx[i] / 16, m.by[i] / 16 + 3);
+    if (mc >= 0 and m.bpt[i] % 4 == 0) { chew(edits: m, mc, 1); }
+    return;
+}
+
+## The flock drifts side to side (a little faster as it thins), sinks slowly, and its birds sit in their places.
+safe func updateFlock(edits m: BlasterGame): void {
+    var lo = 999;
+    var hi = -999;
+    var i = 0;
+    while (i < m.nBirds) {
+        if (m.bs[i] != B_DEAD) {
+            let x = slotX(m, i);
+            if (x < lo) { lo = x; }
+            if (x > hi) { hi = x; }
+        }
+        i = i + 1;
+    }
+    let killed = m.nBirds - m.alive;
+    let spd = 4 + 2 * m.level + killed / 3;
+    if (m.fdir > 0 and hi + 10 >= GW - 4) { m.fdir = -1; }
+    if (m.fdir < 0 and lo - 10 <= 4) { m.fdir = 1; }
+    m.fx16 = m.fx16 + m.fdir * spd;
+    m.sinkAcc = m.sinkAcc + 1;
+    let every = imax(36, 110 - 22 * (m.level - 1));
+    if (m.sinkAcc >= every) {
+        m.sinkAcc = 0;
+        m.fy16 = m.fy16 + 16;
+    }
+    i = 0;
+    while (i < m.nBirds) {
+        if (m.bs[i] == B_FLOCK) {
+            m.bx[i] = slotX(m, i) * 16;
+            m.by[i] = slotY(m, i) * 16;
+        }
+        if (m.bfl[i] > 0) { m.bfl[i] = m.bfl[i] - 1; }
+        i = i + 1;
+    }
+    return;
+}
+
+## A random bird in the flock (not swooping), or -1.
+safe func pickFlockBird(edits m: BlasterGame): int {
+    var n = 0;
+    var i = 0;
+    while (i < m.nBirds) {
+        if (m.bs[i] == B_FLOCK) { n = n + 1; }
+        i = i + 1;
+    }
+    if (n == 0) { return -1; }
+    var k = rnd(edits: m, n);
+    i = 0;
+    while (i < m.nBirds) {
+        if (m.bs[i] == B_FLOCK) {
+            if (k == 0) { return i; }
+            k = k - 1;
+        }
+        i = i + 1;
+    }
+    return -1;
+}
+
+safe func scheduleBirds(edits m: BlasterGame): void {
+    m.swoopT = m.swoopT - 1;
+    if (m.swoopT <= 0) {
+        var swooping = 0;
+        var i = 0;
+        while (i < m.nBirds) {
+            if (m.bs[i] == B_SWOOP) { swooping = swooping + 1; }
+            i = i + 1;
+        }
+        var want = 1;
+        if (m.level >= 2 and rnd(edits: m, 2) == 0) { want = 2; }
+        if (m.level >= 4 and rnd(edits: m, 2) == 0) { want = 3; }
+        let cap = 1 + m.level;
+        var k = 0;
+        while (k < want and swooping < cap) {
+            let b = pickFlockBird(edits: m);
+            if (b >= 0) {
+                startSwoop(edits: m, b);
+                swooping = swooping + 1;
+            }
+            k = k + 1;
+        }
+        m.swoopT = imax(70, 210 - 25 * m.level) + rnd(edits: m, 60);
+    }
+    m.seedT = m.seedT - 1;
+    if (m.seedT <= 0) {
+        let b = pickFlockBird(edits: m);
+        if (b >= 0) { dropSeed(edits: m, m.bx[b], m.by[b] + 80, 0); }
+        m.seedT = imax(30, 100 - 15 * m.level) + rnd(edits: m, 40);
+    }
+    return;
+}
+
+# --- the shots and seeds ---------------------------------------------------------------------------------------------
+
+safe func updateShots(edits m: BlasterGame): void {
+    var k = 0;
+    while (k < 2) {
+        if (m.ma[k] != 0) {
+            var step = 0;
+            while (step < 5 and m.ma[k] != 0) {
+                m.my[k] = m.my[k] - 16;
+                let x = m.mx[k] / 16;
+                let y = m.my[k] / 16;
+                if (y < HUD_H) {
+                    m.ma[k] = 0;
+                } else {
+                    let mc = melonAt(m, x, y);
+                    if (mc >= 0) {
+                        chew(edits: m, mc, 1);
+                        burst(edits: m, x, y, rgb(120, 75, 35), 4, 2);
+                        m.ma[k] = 0;
+                    } else {
+                        var i = 0;
+                        while (i < m.nBirds and m.ma[k] != 0) {
+                            if (m.bs[i] != B_DEAD) {
+                                let w = birdW(m.bk[i]);
+                                let h = birdH(m.bk[i]);
+                                if (boxHit(m.bx[i] / 16 - w / 2, m.by[i] / 16 - h / 2, w, h, x - 1, y - 1, 3, 3)) {
+                                    m.ma[k] = 0;
+                                    burst(edits: m, x, y, rgb(120, 75, 35), 5, 2);
+                                    m.bhp[i] = m.bhp[i] - 1;
+                                    fxPush(edits: m.fx, BX_HIT);
+                                    if (m.bhp[i] <= 0) { killBird(edits: m, i, true); }
+                                    else { m.bfl[i] = 10; }
+                                }
+                            }
+                            i = i + 1;
+                        }
+                    }
+                }
+                step = step + 1;
+            }
+        }
+        k = k + 1;
+    }
+    return;
+}
+
+safe func updateSeeds(edits m: BlasterGame): void {
+    let vy = 18 + 3 * m.level;
+    var k = 0;
+    while (k < MAXSEED) {
+        if (m.sa[k] != 0) {
+            m.sx[k] = m.sx[k] + m.svx[k];
+            m.sy[k] = m.sy[k] + vy;
+            let x = m.sx[k] / 16;
+            let y = m.sy[k] / 16;
+            let mc = melonAt(m, x, y + 1);
+            if (mc >= 0) {
+                chew(edits: m, mc, 2);
+                m.sa[k] = 0;
+            } else if (hatBox(m, x - 1, y - 1, 2, 3) and m.inv == 0) {
+                m.sa[k] = 0;
+                hurt(edits: m);
+            } else if (y > GH + 4 or x < -4 or x > GW + 4) {
+                m.sa[k] = 0;
+            }
+        }
+        k = k + 1;
+    }
+    return;
+}
+
+# --- one tick --------------------------------------------------------------------------------------------------------
+
 pub safe func blasterTick(edits m: BlasterGame, reads p: Pad): int {
     m.t = m.t + 1;
-    if (p.fire) {
-        m.score = 500;
-        fxPush(edits: m.fx, BX_GOAL);
-        return BONUS_WON;
+    m.stateT = m.stateT + 1;
+    updateParts(edits: m);
+    if (m.inv > 0) { m.inv = m.inv - 1; }
+    if (m.flash > 0) { m.flash = m.flash - 1; }
+    if (m.state == S_READY) {
+        updateFlock(edits: m);
+        m.fy16 = 34 * 16;
+        m.sinkAcc = 0;
+        if (m.stateT >= READY_T) {
+            m.state = S_PLAY;
+            m.stateT = 0;
+        }
+        return BONUS_RUN;
     }
-    if (p.held[P_DOWN] != 0) { return BONUS_LOST; }
+    if (m.state == S_WIN) {
+        if (m.stateT == 1) { fxPush(edits: m.fx, BX_GOAL); }
+        if (m.stateT % 10 == 1) {
+            let cx = 30 + rnd(edits: m, GW - 60);
+            burst(edits: m, cx, 60 + rnd(edits: m, 60), rgb(255, 215, 50), 6, 1);
+            burst(edits: m, cx, 60 + rnd(edits: m, 60), rgb(255, 70, 100), 4, 1);
+        }
+        if (m.stateT >= END_T) { return BONUS_WON; }
+        return BONUS_RUN;
+    }
+    if (m.state == S_LOSE) {
+        # the flock settles on the melons and eats them
+        if (m.loseWhy == 1) {
+            updateFlock(edits: m);
+            if (m.stateT % 3 == 0) {
+                let mi = rnd(edits: m, 3);
+                let idx = mi * MEL_N + rnd(edits: m, MEL_N);
+                if (m.mel[idx] > 0) { chew(edits: m, idx, 1); }
+            }
+        }
+        if (m.stateT >= END_T) { return BONUS_LOST; }
+        return BONUS_RUN;
+    }
+
+    # Hattie slides
+    var dir = 0;
+    if (p.held[P_LEFT] != 0) { dir = dir - 1; }
+    if (p.held[P_RIGHT] != 0) { dir = dir + 1; }
+    m.hx = clampi(m.hx + dir * 24, 12 * 16, (GW - 12) * 16);
+    # the blaster: two mud balls in the air at most
+    if (m.cool > 0) { m.cool = m.cool - 1; }
+    if ((p.fire or p.fireHeld) and m.cool == 0) {
+        var k = 0;
+        var fired = false;
+        while (k < 2 and not fired) {
+            if (m.ma[k] == 0) {
+                m.ma[k] = 1;
+                m.mx[k] = m.hx;
+                m.my[k] = (HAT_Y - 1) * 16;
+                fired = true;
+            }
+            k = k + 1;
+        }
+        if (fired) {
+            m.cool = 12;
+            m.flash = 5;
+            fxPush(edits: m.fx, BX_SHOOT);
+        }
+    }
+    updateShots(edits: m);
+    updateFlock(edits: m);
+    scheduleBirds(edits: m);
+    var i = 0;
+    while (i < m.nBirds) {
+        if (m.bs[i] == B_SWOOP) {
+            updateSwooper(edits: m, i);
+            let w = birdW(m.bk[i]);
+            let h = birdH(m.bk[i]);
+            if (m.inv == 0 and hatBox(m, m.bx[i] / 16 - w / 2 + 2, m.by[i] / 16 - h / 2 + 1, w - 4, h - 2)) {
+                killBird(edits: m, i, false);
+                hurt(edits: m);
+            }
+        }
+        i = i + 1;
+    }
+    updateSeeds(edits: m);
+    if (m.state != S_PLAY) { return BONUS_RUN; }
+    if (m.alive <= 0) {
+        m.state = S_WIN;
+        m.stateT = 0;
+        clearSeeds(edits: m);
+        return BONUS_RUN;
+    }
+    # the flock reaching the melons
+    i = 0;
+    while (i < m.nBirds) {
+        if (m.bs[i] == B_FLOCK and m.by[i] / 16 + birdH(m.bk[i]) / 2 >= MEL_Y - 2) {
+            m.state = S_LOSE;
+            m.stateT = 0;
+            m.loseWhy = 1;
+            fxPush(edits: m.fx, BX_BOOM);
+            return BONUS_RUN;
+        }
+        i = i + 1;
+    }
     return BONUS_RUN;
 }
 
+safe func clearSeeds(edits m: BlasterGame): void {
+    var k = 0;
+    while (k < MAXSEED) {
+        m.sa[k] = 0;
+        k = k + 1;
+    }
+    m.ma[0] = 0;
+    m.ma[1] = 0;
+    return;
+}
+
+# --- drawing: the sunrise melon patch --------------------------------------------------------------------------------
+
+func mix(a: int, b: int, k: int, n: int): int {
+    return a + ((b - a) * k) / n;
+}
+
+func skyAt(y: int): int {
+    if (y < 70) { return rgb(mix(46, 150, y, 70), mix(36, 70, y, 70), mix(100, 130, y, 70)); }
+    if (y < 130) { return rgb(mix(150, 245, y - 70, 60), mix(70, 130, y - 70, 60), mix(130, 90, y - 70, 60)); }
+    return rgb(mix(245, 255, y - 130, 46), mix(130, 205, y - 130, 46), mix(90, 110, y - 130, 46));
+}
+
+safe func drawAcacia(edits s: Screen, x: int, base: int, sz: int, c: int): void {
+    fill(edits: s, x, base - sz * 4, 2, sz * 4, c);
+    fill(edits: s, x - sz, base - sz * 4 + 1, 1, 2, c);
+    fill(edits: s, x - sz * 2 + 1, base - sz * 4 - 1, sz * 3, 1, c);
+    fill(edits: s, x + 2, base - sz * 3, 1, 2, c);
+    fill(edits: s, x - sz * 3, base - sz * 4 - 3, sz * 6 + 2, 2, c);
+    fill(edits: s, x - sz * 2, base - sz * 4 - 5, sz * 4 + 3, 2, c);
+    return;
+}
+
+safe func drawField(edits m: BlasterGame, edits s: Screen): void {
+    var y = 0;
+    while (y < HORIZON) {
+        fill(edits: s, 0, y, GW, 1, skyAt(y));
+        y = y + 1;
+    }
+    # the sun coming up behind the hills, and long pink clouds
+    disc(edits: s, 150, HORIZON - 2, 30, rgb(255, 190, 110));
+    disc(edits: s, 150, HORIZON - 2, 24, rgb(255, 236, 160));
+    var k = 0;
+    while (k < 5) {
+        let cy = 40 + k * 22;
+        let cw = 40 + (k * 17) % 30;
+        var cx = ((k * 67 + m.t / (6 + k)) % (GW + cw + 40)) - cw - 20;
+        let cc = dim(skyAt(cy - 30), 115);
+        fill(edits: s, cx, cy, cw, 2, cc);
+        fill(edits: s, cx + 8, cy - 2, cw - 18, 2, cc);
+        k = k + 1;
+    }
+    # far hills and acacias
+    let hill = rgb(110, 50, 80);
+    var x = 0;
+    while (x < GW) {
+        let h = 5 + (sn(x * 3) * 3) / 64 + (sn(x * 7 + 40) * 2) / 64;
+        fill(edits: s, x, HORIZON - h, 1, h, hill);
+        x = x + 1;
+    }
+    drawAcacia(edits: s, 30, HORIZON - 3, 3, rgb(80, 35, 60));
+    drawAcacia(edits: s, 196, HORIZON - 4, 2, rgb(80, 35, 60));
+    drawAcacia(edits: s, 92, HORIZON - 4, 1, rgb(90, 42, 70));
+    # the melon patch, rows of vines running away to the hills
+    y = HORIZON;
+    while (y < GH) {
+        let d = y - HORIZON;
+        fill(edits: s, 0, y, GW, 1, rgb(mix(95, 70, d, 80), mix(120, 150, d, 80), mix(55, 45, d, 80)));
+        y = y + 1;
+    }
+    var r = 0;
+    var ry = HORIZON + 2;
+    while (r < 10) {
+        let th = 1 + r / 3;
+        let vine = rgb(mix(60, 30, r, 10), mix(100, 110, r, 10), mix(40, 30, r, 10));
+        fill(edits: s, 0, ry, GW, th, vine);
+        # leaves along the row
+        let gap = 10 + r * 4;
+        var lx = (r * 13) % gap;
+        while (lx < GW) {
+            fill(edits: s, lx, ry - th, th + 1, th, rgb(70, 150, 55));
+            fill(edits: s, lx + th + 1, ry - th + 1, th, th, rgb(45, 120, 45));
+            # now and then a small melon in the far rows
+            if (r < 6 and (lx / gap + r) % 5 == 2) {
+                fill(edits: s, lx + 2, ry - th - 1, th + 3, th + 1, rgb(40, 110, 40));
+                fill(edits: s, lx + 3, ry - th - 1, 1, th + 1, rgb(110, 190, 80));
+            }
+            lx = lx + gap;
+        }
+        ry = ry + 3 + r * 2;
+        r = r + 1;
+    }
+    return;
+}
+
+safe func drawMelons(edits m: BlasterGame, edits s: Screen): void {
+    var mi = 0;
+    while (mi < 3) {
+        let ox = melonLeft(mi);
+        # a soft shadow
+        fill(edits: s, ox + 2, MEL_Y + MEL_CH * 2 - 1, MEL_CW * 2 - 4, 2, rgb(40, 80, 30));
+        var cy = 0;
+        while (cy < MEL_CH) {
+            var cx = 0;
+            while (cx < MEL_CW) {
+                let v = m.mel[mi * MEL_N + cy * MEL_CW + cx];
+                if (v == 1) {
+                    var c = rgb(60, 160, 60);
+                    if ((cx + cy / 3) % 3 == 0) { c = rgb(25, 95, 35); }
+                    if (cy == 0 or cy == 1 and (cx == 4 or cx == 5)) { c = dim(c, 125); }
+                    if (cy == MEL_CH - 1) { c = dim(c, 80); }
+                    fill(edits: s, ox + cx * 2, MEL_Y + cy * 2, 2, 2, c);
+                } else if (v == 2) {
+                    var c = rgb(235, 60, 70);
+                    if ((cx * 7 + cy * 3) % 5 == 0) { c = rgb(30, 20, 20); }
+                    fill(edits: s, ox + cx * 2, MEL_Y + cy * 2, 2, 2, c);
+                }
+                cx = cx + 1;
+            }
+            cy = cy + 1;
+        }
+        mi = mi + 1;
+    }
+    return;
+}
+
+# --- drawing: Hattie --------------------------------------------------------------------------------------------------
+
+## From behind: ears, the flower, a round pink back, a little tail, the blaster held up over her head.
+safe func drawHattieBack(edits s: Screen, x: int, y: int): void {
+    spRow(edits: s, ".........ll.........", x, y, 1, false);
+    spRow(edits: s, "........llll........", x, y + 1, 1, false);
+    spRow(edits: s, "........nNNn........", x, y + 2, 1, false);
+    spRow(edits: s, "........nnnn........", x, y + 3, 1, false);
+    spRow(edits: s, "...dd...nNNn...dd...", x, y + 4, 1, false);
+    spRow(edits: s, "..dppd..nnnn..dppfff", x, y + 5, 1, false);
+    spRow(edits: s, "..dppppppppppppdfyff", x, y + 6, 1, false);
+    spRow(edits: s, "...pppppppppppppfff.", x, y + 7, 1, false);
+    spRow(edits: s, "...pppppppppppppp...", x, y + 8, 1, false);
+    spRow(edits: s, "....pppppppppppp....", x, y + 9, 1, false);
+    spRow(edits: s, "...dppppppppppppd...", x, y + 10, 1, false);
+    spRow(edits: s, ".ddpppppppppppppppdd", x, y + 11, 1, false);
+    spRow(edits: s, "dppppppppppppppppppd", x, y + 12, 1, false);
+    spRow(edits: s, "dppppppppppppppppppd", x, y + 13, 1, false);
+    spRow(edits: s, ".dppppppppppppppppd.", x, y + 14, 1, false);
+    spRow(edits: s, "..pppppppppppppppp..", x, y + 15, 1, false);
+    spRow(edits: s, "...ppppppddpppppp...", x, y + 16, 1, false);
+    spRow(edits: s, "...pppppdkkdppppp...", x, y + 17, 1, false);
+    spRow(edits: s, "...ppp........ppp...", x, y + 18, 1, false);
+    spRow(edits: s, "...ddd........ddd...", x, y + 19, 1, false);
+    return;
+}
+
+## Turned round, cheering, the blaster held high in both hands.
+safe func drawHattieWin(edits s: Screen, x: int, y: int): void {
+    spRow(edits: s, "..llnnnnnnnnnnnnNl..", x, y + 3, 1, false);
+    spRow(edits: s, "...p..........p.....", x, y + 4, 1, false);
+    spRow(edits: s, "...p...dd..dd.p.fff.", x, y + 5, 1, false);
+    spRow(edits: s, "...pp.dppppppd.pfyff", x, y + 6, 1, false);
+    spRow(edits: s, "....ppppppppppppfff.", x, y + 7, 1, false);
+    spRow(edits: s, "....pppkwppkwppp....", x, y + 8, 1, false);
+    spRow(edits: s, "....pppppppppppp....", x, y + 9, 1, false);
+    spRow(edits: s, "...pppkppppppkppp...", x, y + 10, 1, false);
+    spRow(edits: s, "...pppprwwwwrpppp...", x, y + 11, 1, false);
+    spRow(edits: s, "....pppprrrrpppp....", x, y + 12, 1, false);
+    spRow(edits: s, ".....pppppppppp.....", x, y + 13, 1, false);
+    spRow(edits: s, "....pppppppppppp....", x, y + 14, 1, false);
+    spRow(edits: s, "...pppppppppppppp...", x, y + 15, 1, false);
+    spRow(edits: s, "...pppppppppppppp...", x, y + 16, 1, false);
+    spRow(edits: s, "....pppppppppppp....", x, y + 17, 1, false);
+    spRow(edits: s, "....ppp......ppp....", x, y + 18, 1, false);
+    spRow(edits: s, "....ddd......ddd....", x, y + 19, 1, false);
+    return;
+}
+
+## Sat down in the dirt, dizzy, the blaster drooping.
+safe func drawHattieLose(edits s: Screen, x: int, y: int): void {
+    spRow(edits: s, "...dd........dd.fff.", x, y + 6, 1, false);
+    spRow(edits: s, "..dppd......dppdfyff", x, y + 7, 1, false);
+    spRow(edits: s, "...pppppppppppppfff.", x, y + 8, 1, false);
+    spRow(edits: s, "...ppkpkppppkpkppp..", x, y + 9, 1, false);
+    spRow(edits: s, "...pppkppppppkpppp..", x, y + 10, 1, false);
+    spRow(edits: s, "...ppkpkppppkpkppp..", x, y + 11, 1, false);
+    spRow(edits: s, "...pppppppppppppp...", x, y + 12, 1, false);
+    spRow(edits: s, "...ppppppkkkkpppp...", x, y + 13, 1, false);
+    spRow(edits: s, "....pppppppppppp....", x, y + 14, 1, false);
+    spRow(edits: s, "..nnppppppppppppp...", x, y + 15, 1, false);
+    spRow(edits: s, ".nnpppppppppppppppp.", x, y + 16, 1, false);
+    spRow(edits: s, "ll.pppppppppppppppp.", x, y + 17, 1, false);
+    spRow(edits: s, "...pppppppppppppppp.", x, y + 18, 1, false);
+    spRow(edits: s, ".dddpp........ppddd.", x, y + 19, 1, false);
+    # mud splats on her
+    fill(edits: s, x + 6, y + 15, 2, 2, rgb(110, 70, 35));
+    fill(edits: s, x + 13, y + 17, 2, 1, rgb(110, 70, 35));
+    fill(edits: s, x + 10, y + 8, 2, 1, rgb(110, 70, 35));
+    return;
+}
+
+safe func drawHattie(edits m: BlasterGame, edits s: Screen): void {
+    let x = m.hx / 16 - 10;
+    if (m.state == S_WIN) {
+        var hop = 0;
+        if ((m.stateT / 8) % 2 == 0) { hop = 3; }
+        drawHattieWin(edits: s, x, HAT_Y - hop);
+        return;
+    }
+    if (m.state == S_LOSE) {
+        drawHattieLose(edits: s, x, HAT_Y);
+        # birdie stars round her head
+        var k = 0;
+        while (k < 3) {
+            let a = m.t * 6 + k * 85;
+            let sx = x + 10 + (cs(a) * 11) / 64;
+            let sy = HAT_Y + 4 + (sn(a) * 3) / 64;
+            fill(edits: s, sx, sy, 2, 2, rgb(255, 225, 60));
+            k = k + 1;
+        }
+        return;
+    }
+    if (m.inv > 0 and (m.inv / 4) % 2 == 1) { return; }
+    var kick = 0;
+    if (m.flash > 2) { kick = 1; }
+    drawHattieBack(edits: s, x, HAT_Y + kick);
+    if (m.flash > 0) {
+        disc(edits: s, m.hx / 16, HAT_Y - 2, 1 + m.flash / 2, rgb(150, 95, 45));
+    }
+    return;
+}
+
+# --- drawing: the birds ----------------------------------------------------------------------------------------------
+
+## One row, in the palette or (flashC >= 0) as a white flash.
+safe func bRow(edits s: Screen, r: string, x: int, y: int, flashC: int): void {
+    if (flashC >= 0) { spRowC(edits: s, r, x, y, 1, false, flashC); } else { spRow(edits: s, r, x, y, 1, false); }
+    return;
+}
+
+## A plump weaver: yellow, black mask, olive wings, wings up (f 0) or down (f 1).
+safe func drawWeaver(edits s: Screen, x: int, y: int, f: int, fc: int): void {
+    if (f == 0) {
+        bRow(edits: s, "u...........u", x, y, fc);
+        bRow(edits: s, "uu...yyy...uu", x, y + 1, fc);
+        bRow(edits: s, ".uuywkkkwyuu.", x, y + 2, fc);
+        bRow(edits: s, "..uyykokyyu..", x, y + 3, fc);
+        bRow(edits: s, "...yyyyyyy...", x, y + 4, fc);
+        bRow(edits: s, "...yyyyyyy...", x, y + 5, fc);
+        bRow(edits: s, "....yyyyy....", x, y + 6, fc);
+        bRow(edits: s, ".....o.o.....", x, y + 7, fc);
+    } else {
+        bRow(edits: s, ".............", x, y, fc);
+        bRow(edits: s, ".....yyy.....", x, y + 1, fc);
+        bRow(edits: s, "...ywkkkwy...", x, y + 2, fc);
+        bRow(edits: s, "..uyykokyyu..", x, y + 3, fc);
+        bRow(edits: s, ".uuyyyyyyyuu.", x, y + 4, fc);
+        bRow(edits: s, "uu.yyyyyyy.uu", x, y + 5, fc);
+        bRow(edits: s, "u...yyyyy...u", x, y + 6, fc);
+        bRow(edits: s, ".....o.o.....", x, y + 7, fc);
+    }
+    return;
+}
+
+## A hornbill: black with a white bib, a yellow casque and a big orange beak.
+safe func drawHornbill(edits s: Screen, x: int, y: int, f: int, fc: int): void {
+    if (f == 0) {
+        bRow(edits: s, "w.............w", x, y, fc);
+        bRow(edits: s, "kw....kyk....wk", x, y + 1, fc);
+        bRow(edits: s, ".kk..kwywk..kk.", x, y + 2, fc);
+        bRow(edits: s, "..kkkkyyykkkk..", x, y + 3, fc);
+        bRow(edits: s, "...kkwyoywkk...", x, y + 4, fc);
+        bRow(edits: s, "...kwwwowwwk...", x, y + 5, fc);
+        bRow(edits: s, "...kwwwowwwk...", x, y + 6, fc);
+        bRow(edits: s, "....kwwrwwk....", x, y + 7, fc);
+        bRow(edits: s, ".....kkkkk.....", x, y + 8, fc);
+        bRow(edits: s, "......L.L......", x, y + 9, fc);
+    } else {
+        bRow(edits: s, "...............", x, y, fc);
+        bRow(edits: s, "......kyk......", x, y + 1, fc);
+        bRow(edits: s, ".....kwywk.....", x, y + 2, fc);
+        bRow(edits: s, "....kkyyykk....", x, y + 3, fc);
+        bRow(edits: s, "..kkkwyoywkkk..", x, y + 4, fc);
+        bRow(edits: s, ".kkkwwwowwwkkk.", x, y + 5, fc);
+        bRow(edits: s, "kk.kwwwowwwk.kk", x, y + 6, fc);
+        bRow(edits: s, "w...kwwrwwk...w", x, y + 7, fc);
+        bRow(edits: s, ".....kkkkk.....", x, y + 8, fc);
+        bRow(edits: s, "......L.L......", x, y + 9, fc);
+    }
+    return;
+}
+
+safe func drawBirds(edits m: BlasterGame, edits s: Screen): void {
+    var i = 0;
+    while (i < m.nBirds) {
+        if (m.bs[i] != B_DEAD) {
+            let x = m.bx[i] / 16;
+            let y = m.by[i] / 16;
+            var rate = 8;
+            if (m.bs[i] == B_SWOOP) { rate = 4; }
+            let f = ((m.t / rate) + i) % 2;
+            var fc = -1;
+            if (m.bfl[i] > 0 and (m.bfl[i] / 2) % 2 == 0) { fc = rgb(255, 255, 255); }
+            if (m.bk[i] == 1) { drawHornbill(edits: s, x - 7, y - 5, f, fc); }
+            else { drawWeaver(edits: s, x - 6, y - 4, f, fc); }
+        }
+        i = i + 1;
+    }
+    return;
+}
+
+# --- drawing: the rest ------------------------------------------------------------------------------------------------
+
+safe func drawHeart(edits s: Screen, x: int, y: int, full: bool): void {
+    var c = rgb(235, 40, 70);
+    if (not full) { c = rgb(70, 50, 70); }
+    spRowC(edits: s, ".rr.rr.", x, y, 1, false, c);
+    spRowC(edits: s, "rrrrrrr", x, y + 1, 1, false, c);
+    spRowC(edits: s, "rrrrrrr", x, y + 2, 1, false, c);
+    spRowC(edits: s, ".rrrrr.", x, y + 3, 1, false, c);
+    spRowC(edits: s, "..rrr..", x, y + 4, 1, false, c);
+    spRowC(edits: s, "...r...", x, y + 5, 1, false, c);
+    if (full) { put(edits: s, x + 1, y + 1, rgb(255, 180, 190)); }
+    return;
+}
+
 pub safe func blasterDraw(edits m: BlasterGame, edits s: Screen): void {
-    clear(edits: s, rgb(20, 10, 40));
-    textC(edits: s, bonusName(B_BLASTER), 100, rgb(255, 225, 60), 1);
-    textC(edits: s, "STUB: SPACE WINS  DOWN LOSES", 120, rgb(200, 200, 220), 1);
+    drawField(edits: m, edits: s);
+    drawMelons(edits: m, edits: s);
+    drawHattie(edits: m, edits: s);
+    drawBirds(edits: m, edits: s);
+    # seeds
+    var k = 0;
+    while (k < MAXSEED) {
+        if (m.sa[k] != 0) {
+            let x = m.sx[k] / 16;
+            let y = m.sy[k] / 16;
+            # a striped sunflower seed, point down
+            fill(edits: s, x - 1, y - 2, 3, 4, rgb(45, 30, 25));
+            fill(edits: s, x, y - 2, 1, 3, rgb(235, 225, 200));
+            put(edits: s, x, y + 2, rgb(45, 30, 25));
+        }
+        k = k + 1;
+    }
+    # mud balls with a short trail
+    k = 0;
+    while (k < 2) {
+        if (m.ma[k] != 0) {
+            let x = m.mx[k] / 16;
+            let y = m.my[k] / 16;
+            fill(edits: s, x, y + 3, 1, 4, rgb(150, 105, 60));
+            disc(edits: s, x, y, 2, rgb(115, 72, 35));
+            put(edits: s, x - 1, y - 1, rgb(190, 145, 95));
+        }
+        k = k + 1;
+    }
+    # feathers and splats
+    k = 0;
+    while (k < MAXPART) {
+        if (m.ql[k] > 0) {
+            var c = m.qc[k];
+            if (m.ql[k] < 10) { c = dim(c, (m.ql[k] * 100) / 10); }
+            let x = m.qx[k] / 16;
+            let y = m.qy[k] / 16;
+            if (m.qg[k] == 1) {
+                if ((m.ql[k] / 4) % 2 == 0) { fill(edits: s, x, y, 2, 1, c); } else { fill(edits: s, x, y, 1, 2, c); }
+            } else {
+                put(edits: s, x, y, c);
+            }
+        }
+        k = k + 1;
+    }
+    k = 0;
+    while (k < MAXPOP) {
+        if (m.ut[k] > 0) {
+            let str = m.uv[k].to_string();
+            text(edits: s, str, m.ux[k] - str.length() * 3, m.uy[k], rgb(255, 245, 200), 1);
+        }
+        k = k + 1;
+    }
+    # under the bar: hearts, and how many birds are left
+    fill(edits: s, 0, HUD_H, GW, 10, rgb(30, 22, 60));
+    k = 0;
+    while (k < 3) {
+        drawHeart(edits: s, 4 + k * 10, HUD_H + 2, k < m.hearts);
+        k = k + 1;
+    }
+    let left = "BIRDS " + m.alive.to_string();
+    text(edits: s, left, GW - 4 - left.length() * 6, HUD_H + 2, rgb(255, 215, 50), 1);
+    text(edits: s, "LV " + m.level.to_string(), 96, HUD_H + 2, rgb(200, 190, 230), 1);
+    if (m.state == S_READY) {
+        textC(edits: s, "READY!", 112, rgb(255, 245, 200), 2);
+        textC(edits: s, "ARROWS SLIDE   SPACE FIRES", 134, rgb(60, 25, 50), 1);
+    }
+    if (m.state == S_WIN) { textC(edits: s, "PATCH SAVED!", 120, rgb(255, 255, 230), 2); }
+    if (m.state == S_LOSE) {
+        if (m.loseWhy == 1) { textC(edits: s, "THE FLOCK GOT THE MELONS!", 124, rgb(80, 20, 40), 1); }
+        else { textC(edits: s, "OUT OF HEARTS!", 120, rgb(80, 20, 40), 2); }
+    }
     return;
 }
 
