@@ -3,6 +3,12 @@
 An original maze-chase game written in [Loup](https://github.com/code-craft-ai-company/loup), running on Loup's
 Win32 game backend.
 
+<p align="center">
+  <img src="docs/screenshots/title.png" width="260" alt="The title screen: Hattie and the four game wardens">
+  <img src="docs/screenshots/maze.png" width="260" alt="Hattie in the maze, with the wardens leaving the pen and the portals at the tunnel ends">
+  <img src="docs/screenshots/portal.png" width="260" alt="The portal's title card for Hog Cycle">
+</p>
+
 Hattie the hippo munches her way round the watering-hole maze while four game wardens try to catch her:
 
 - **CHIEF** chases her straight on.
@@ -29,6 +35,19 @@ came (she keeps her lives). The bonus games come round in turn and get harder wi
 | 5 | **Watering Hole Dash** | Cross the safari road, then the river on logs and crocodile backs (hippos can't really swim), and fill all five mud wallows. |
 
 Press 1 to 5 on the title screen to practise one.
+
+<table>
+  <tr>
+    <td align="center"><img src="docs/screenshots/hog-cycle.png" width="260" alt="Hog Cycle"><br><b>Hog Cycle</b></td>
+    <td align="center"><img src="docs/screenshots/mud-blaster.png" width="260" alt="Mud Blaster"><br><b>Mud Blaster</b></td>
+    <td align="center"><img src="docs/screenshots/rhino-rampage.png" width="260" alt="Rhino Rampage: the rhino tumbles off the cliff"><br><b>Rhino Rampage</b></td>
+  </tr>
+  <tr>
+    <td align="center"><img src="docs/screenshots/mango-grove.png" width="260" alt="Mango Grove"><br><b>Mango Grove</b></td>
+    <td align="center"><img src="docs/screenshots/watering-hole-dash.png" width="260" alt="Watering Hole Dash"><br><b>Watering Hole Dash</b></td>
+    <td></td>
+  </tr>
+</table>
 
 ## Controls
 
