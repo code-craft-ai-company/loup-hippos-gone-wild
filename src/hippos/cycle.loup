@@ -1,39 +1,1095 @@
 @mode(host.native)
 
-# cycle — bonus game B_CYCLE (see bonus.loup). A STUB until the real game lands: Space wins, Down loses.
+# cycle — bonus game B_CYCLE (see bonus.loup): HOG CYCLE.
+#
+# A dusty savanna arena at dusk, seen from above, fenced by a thorn-bush border. Hattie rides her pink scooter-bike
+# on a grid of 4 px cells, laying a glowing pink rut behind her; each warden biker (a khaki safari hat seen from above)
+# lays a trail in his shirt colour. Trails and the fence are walls. Arrows turn Hattie 90 degrees (never straight back
+# into herself). The wardens look a few cells ahead, sometimes cut across toward her, and now and then misjudge a turn.
+# Level 1 has one warden; one more a level up to three, and they ride faster. Win: every warden crashes (250 points
+# each, a dust explosion) or Hattie lasts 40 seconds. Lose: Hattie hits a trail or the fence (she tumbles off, seeing
+# stars).
 
-from hippos.arcade import (Screen, GW, GH, rgb, fill, clear, textC);
-from hippos.bonus import (Pad, Fx, fxPush, BONUS_RUN, BONUS_WON, BONUS_LOST, P_DOWN, BX_GOAL, B_CYCLE, bonusName);
+from hippos.arcade import (Screen, GW, GH, GPIX, rgb, dim, put, fill, disc, text, textC);
+from hippos.bonus import (Pad, Fx, fxPush, BONUS_RUN, BONUS_WON, BONUS_LOST, HUD_H, P_RIGHT, P_LEFT, P_UP, P_DOWN,
+    BX_TURN, BX_BOOM, BX_GOAL, pal, lcg, lcgBelow);
+
+# the grid: 56 x 58 cells of 4 px below the strip; the two outer cells all round are the thorn fence
+const GC: int = 56;
+const GR: int = 58;
+const NCELL: int = 3248;
+const CELL: int = 4;
+const AY: int = 24;
+const FENCE: int = 2;
+
+# grid cell values: 0 open, 1 fence, 2 Hattie's trail, 3 + i warden i's trail
+const G_OPEN: int = 0;
+const G_FENCE: int = 1;
+const G_HATTIE: int = 2;
+
+# phases
+const PH_READY: int = 0;
+const PH_PLAY: int = 1;
+const PH_WON: int = 2;
+const PH_LOST: int = 3;
+
+const READY_T: int = 120;
+const PLAY_T: int = 2400;
+const WON_T: int = 75;
+const LOST_T: int = 90;
+const FADE_T: int = 45;
+
+# speeds: per tick, a step of one cell at 100
+const STEP: int = 100;
+const HATTIE_SPEED: int = 30;
+
+const MAXW: int = 3;
+const MAXP: int = 96;
 
 pub unique class CycleGame {
     pub var fx: Fx = Fx();
     pub var t: int = 0;
     pub var level: int = 1;
     pub var score: int = 0;
+    pub var phase: int = 0;
+    pub var phaseT: int = 0;
+    pub var playT: int = 0;
+    pub var rs: int = 1;
+    pub var timeUp: bool = false;
+    # the arena
+    pub var grid: buffer[int, 3248];
+    pub var link: buffer[int, 3248];
+    pub var vis: buffer[int, 3248];
+    pub var stamp: int = 0;
+    pub var bg: buffer[int, 57344];
+    pub var bgReady: bool = false;
+    # Hattie
+    pub var hx: int = 0;
+    pub var hy: int = 0;
+    pub var hdir: int = 0;
+    pub var hacc: int = 0;
+    pub var turnQ: buffer[int, 2];
+    pub var turnN: int = 0;
+    pub var prevHeld: buffer[int, 4];
+    pub var crashX: int = 0;
+    pub var crashY: int = 0;
+    # the wardens
+    pub var nw: int = 1;
+    pub var wspeed: int = 26;
+    pub var wx: buffer[int, 3];
+    pub var wy: buffer[int, 3];
+    pub var wdir: buffer[int, 3];
+    pub var wacc: buffer[int, 3];
+    pub var wlive: buffer[int, 3];
+    pub var wdeadT: buffer[int, 3];
+    pub var wcol: buffer[int, 3];
+    # particles (x16 fixed point)
+    pub var qx: buffer[int, 96];
+    pub var qy: buffer[int, 96];
+    pub var qvx: buffer[int, 96];
+    pub var qvy: buffer[int, 96];
+    pub var ql: buffer[int, 96];
+    pub var qc: buffer[int, 96];
+    pub var qNext: int = 0;
 }
+
+# --- small helpers ---------------------------------------------------------------------------------------------------
+
+safe func rnd(edits m: CycleGame, n: int): int {
+    m.rs = lcg(m.rs);
+    return lcgBelow(m.rs, n);
+}
+
+func dxOf(d: int): int {
+    if (d == P_RIGHT) { return 1; }
+    if (d == P_LEFT) { return -1; }
+    return 0;
+}
+
+func dyOf(d: int): int {
+    if (d == P_DOWN) { return 1; }
+    if (d == P_UP) { return -1; }
+    return 0;
+}
+
+func opposite(d: int): int {
+    if (d == P_RIGHT) { return P_LEFT; }
+    if (d == P_LEFT) { return P_RIGHT; }
+    if (d == P_UP) { return P_DOWN; }
+    return P_UP;
+}
+
+func leftOf(d: int): int {
+    if (d == P_UP) { return P_LEFT; }
+    if (d == P_LEFT) { return P_DOWN; }
+    if (d == P_DOWN) { return P_RIGHT; }
+    return P_UP;
+}
+
+func rightOf(d: int): int {
+    return opposite(leftOf(d));
+}
+
+func linkBit(d: int): int {
+    if (d == P_RIGHT) { return 1; }
+    if (d == P_LEFT) { return 2; }
+    if (d == P_UP) { return 4; }
+    return 8;
+}
+
+func isOpen(reads m: CycleGame, x: int, y: int): bool {
+    if (x < 0 or y < 0 or x >= GC or y >= GR) { return false; }
+    return m.grid[y * GC + x] == G_OPEN;
+}
+
+## Open cells straight ahead of (x, y) along d, up to `cap`.
+func runLen(reads m: CycleGame, x: int, y: int, d: int, cap: int): int {
+    var n = 0;
+    var cx = x + dxOf(d);
+    var cy = y + dyOf(d);
+    while (n < cap and isOpen(m, cx, cy)) {
+        n = n + 1;
+        cx = cx + dxOf(d);
+        cy = cy + dyOf(d);
+    }
+    return n;
+}
+
+## Open cells reachable from (x0, y0), counted up to `cap` (a small flood fill).
+safe func space(edits m: CycleGame, x0: int, y0: int, cap: int): int {
+    if (not isOpen(m, x0, y0)) { return 0; }
+    m.stamp = m.stamp + 1;
+    let st = m.stamp;
+    var q: list[int] = [];
+    q.push(y0 * GC + x0);
+    m.vis[y0 * GC + x0] = st;
+    var head = 0;
+    while (head < q.length() and q.length() < cap) {
+        let idx = q[head];
+        head = head + 1;
+        let x = idx % GC;
+        let y = idx / GC;
+        var d = 0;
+        while (d < 4) {
+            let nx = x + dxOf(d);
+            let ny = y + dyOf(d);
+            if (isOpen(m, nx, ny)) {
+                let ni = ny * GC + nx;
+                if (m.vis[ni] != st) {
+                    m.vis[ni] = st;
+                    q.push(ni);
+                }
+            }
+            d = d + 1;
+        }
+    }
+    return q.length();
+}
+
+## A warden's trail colour: olive, teal, orange, violet.
+func trailCol(k: int): int {
+    if (k == 0) { return rgb(160, 180, 60); }
+    if (k == 1) { return rgb(40, 200, 190); }
+    if (k == 2) { return rgb(255, 145, 40); }
+    return rgb(170, 105, 240);
+}
+
+## A warden's shirt (a little deeper than his trail).
+func shirtCol(k: int): int {
+    if (k == 0) { return rgb(120, 140, 60); }
+    if (k == 1) { return rgb(30, 150, 145); }
+    if (k == 2) { return rgb(225, 115, 30); }
+    return rgb(130, 80, 200);
+}
+
+func hash(x: int, y: int, k: int): int {
+    let a = (x * 1619 + y * 31337 + k * 6971) % 65521;
+    let v = lcg(lcg((a * a) % 2147483647 + a * 7));
+    return (v / 65536) % 32768;
+}
+
+# --- particles -------------------------------------------------------------------------------------------------------
+
+safe func puff(edits m: CycleGame, x: int, y: int, c: int, n: int, spd: int, life: int): void {
+    var i = 0;
+    while (i < n) {
+        let k = m.qNext;
+        m.qNext = (m.qNext + 1) % MAXP;
+        m.qx[k] = x * 16;
+        m.qy[k] = y * 16;
+        m.qvx[k] = rnd(edits: m, spd * 2 + 1) - spd;
+        m.qvy[k] = rnd(edits: m, spd * 2 + 1) - spd;
+        m.ql[k] = life + rnd(edits: m, life / 2 + 1);
+        m.qc[k] = c;
+        i = i + 1;
+    }
+    return;
+}
+
+safe func particlesStep(edits m: CycleGame): void {
+    var k = 0;
+    while (k < MAXP) {
+        if (m.ql[k] > 0) {
+            m.qx[k] = m.qx[k] + m.qvx[k];
+            m.qy[k] = m.qy[k] + m.qvy[k];
+            m.qvx[k] = (m.qvx[k] * 7) / 8;
+            m.qvy[k] = (m.qvy[k] * 7) / 8;
+            m.ql[k] = m.ql[k] - 1;
+        }
+        k = k + 1;
+    }
+    return;
+}
+
+## A dust explosion at pixel (x, y).
+safe func boom(edits m: CycleGame, x: int, y: int): void {
+    puff(edits: m, x, y, rgb(215, 170, 110), 14, 40, 22);
+    puff(edits: m, x, y, rgb(160, 115, 70), 10, 30, 28);
+    puff(edits: m, x, y, rgb(255, 200, 90), 6, 48, 12);
+    fxPush(edits: m.fx, BX_BOOM);
+    return;
+}
+
+# --- the arena -------------------------------------------------------------------------------------------------------
+
+## The dusk sky strip, the sand and the thorn-bush fence, drawn once into `bg`.
+safe func bgBuild(edits m: CycleGame): void {
+    var y = 0;
+    while (y < GH) {
+        var x = 0;
+        while (x < GW) {
+            var c = 0;
+            if (y < AY) {
+                # the dusk sky: deep violet above, glowing orange at the horizon
+                let k = (y * 100) / AY;
+                c = rgb(60 + (180 * k) / 100, 30 + (70 * k) / 100, 90 - (40 * k) / 100);
+            } else {
+                # the sand: warm at the top, cooler toward the bottom, speckled
+                let ky = ((y - AY) * 40) / (GH - AY);
+                let h = hash(x, y, 1);
+                var r = 200 - ky;
+                var gg = 140 - ky;
+                var b = 92 - ky / 2;
+                if (h % 7 == 0) {
+                    r = r - 14;
+                    gg = gg - 12;
+                    b = b - 8;
+                } else if (h % 11 == 0) {
+                    r = r + 10;
+                    gg = gg + 8;
+                    b = b + 6;
+                }
+                c = rgb(r, gg, b);
+            }
+            m.bg[y * GW + x] = c;
+            x = x + 1;
+        }
+        y = y + 1;
+    }
+    # a low sun on the horizon of the strip
+    var sx = 0 - 9;
+    while (sx <= 9) {
+        var sy = 0 - 9;
+        while (sy <= 0) {
+            if (sx * sx + sy * sy <= 81) {
+                let px = 100 + sx;
+                let py = AY - 1 + sy;
+                if (py >= 0) { m.bg[py * GW + px] = rgb(255, 205, 90); }
+            }
+            sy = sy + 1;
+        }
+        sx = sx + 1;
+    }
+    # pebbles and dry grass tufts on the sand
+    var n = 0;
+    while (n < 70) {
+        let px = 10 + hash(n, 3, 7) % (GW - 20);
+        let py = AY + 10 + hash(n, 5, 9) % (GH - AY - 20);
+        if (n % 3 == 0) {
+            m.bg[py * GW + px] = rgb(150, 110, 75);
+            m.bg[py * GW + px + 1] = rgb(120, 88, 60);
+        } else {
+            let gc = rgb(150, 145, 70);
+            m.bg[py * GW + px] = gc;
+            m.bg[(py - 1) * GW + px - 1] = gc;
+            m.bg[(py - 1) * GW + px + 1] = gc;
+            m.bg[(py - 2) * GW + px] = rgb(175, 165, 85);
+        }
+        n = n + 1;
+    }
+    # the thorn-bush fence: dark green ground, round bushes, pale thorns and red berries
+    let w = FENCE * CELL;
+    y = AY;
+    while (y < GH) {
+        var x = 0;
+        while (x < GW) {
+            if (x < w or x >= GW - w or y < AY + w or y >= GH - w) { m.bg[y * GW + x] = rgb(38, 62, 28); }
+            x = x + 1;
+        }
+        y = y + 1;
+    }
+    var i = 0;
+    while (i < 200) {
+        var bx = 0;
+        var by = 0;
+        let per = (GW / 6) * 2 + ((GH - AY) / 6) * 2;
+        if (i < per) {
+            let side = i % 4;
+            let j = i / 4;
+            if (side == 0) {
+                bx = 3 + j * 6;
+                by = AY + 3;
+            } else if (side == 1) {
+                bx = 3 + j * 6;
+                by = GH - 4;
+            } else if (side == 2) {
+                bx = 3;
+                by = AY + 3 + j * 6;
+            } else {
+                bx = GW - 4;
+                by = AY + 3 + j * 6;
+            }
+            if (bx < GW and by < GH) {
+                let r = 4 + hash(i, 1, 2) % 2;
+                var dy = 0 - r;
+                while (dy <= r) {
+                    var dx = 0 - r;
+                    while (dx <= r) {
+                        let px = bx + dx;
+                        let py = by + dy;
+                        if (dx * dx + dy * dy <= r * r and px >= 0 and px < GW and py >= AY and py < GH) {
+                            if (px < w or px >= GW - w or py < AY + w or py >= GH - w) {
+                                var c = rgb(55, 100, 40);
+                                if (dx + dy < 0 - r / 2) { c = rgb(85, 140, 55); }
+                                if (dx + dy > r / 2) { c = rgb(35, 70, 28); }
+                                let h = hash(px, py, 4);
+                                if (h % 13 == 0) { c = rgb(225, 215, 170); }
+                                if (h % 61 == 0) { c = rgb(220, 40, 50); }
+                                m.bg[py * GW + px] = c;
+                            }
+                        }
+                        dx = dx + 1;
+                    }
+                    dy = dy + 1;
+                }
+            }
+        }
+        i = i + 1;
+    }
+    m.bgReady = true;
+    return;
+}
+
+safe func occupy(edits m: CycleGame, x: int, y: int, v: int): void {
+    m.grid[y * GC + x] = v;
+    m.link[y * GC + x] = 0;
+    return;
+}
+
+## A bike moves from (x, y) along d: the two cells are linked so the rut draws as one line.
+safe func joinCells(edits m: CycleGame, x: int, y: int, d: int): void {
+    let a = y * GC + x;
+    let b = (y + dyOf(d)) * GC + x + dxOf(d);
+    m.link[a] = m.link[a] + linkBit(d);
+    m.link[b] = m.link[b] + linkBit(opposite(d));
+    return;
+}
+
+# --- starting a round ------------------------------------------------------------------------------------------------
 
 pub safe func cycleStart(edits m: CycleGame, seed: int, level: int): void {
     m.t = 0;
     m.level = level;
+    if (m.level < 1) { m.level = 1; }
     m.score = 0;
+    m.phase = PH_READY;
+    m.phaseT = 0;
+    m.playT = 0;
+    m.timeUp = false;
+    m.rs = seed % 2147483647;
+    if (m.rs <= 0) { m.rs = 1; }
+    m.fx.n = 0;
+    if (not m.bgReady) { bgBuild(edits: m); }
+    var i = 0;
+    while (i < NCELL) {
+        let x = i % GC;
+        let y = i / GC;
+        if (x < FENCE or y < FENCE or x >= GC - FENCE or y >= GR - FENCE) { m.grid[i] = G_FENCE; }
+        else { m.grid[i] = G_OPEN; }
+        m.link[i] = 0;
+        m.vis[i] = 0;
+        i = i + 1;
+    }
+    m.stamp = 0;
+    # Hattie: bottom middle, riding right
+    m.hx = 27;
+    m.hy = 48;
+    m.hdir = P_RIGHT;
+    m.hacc = 0;
+    m.turnN = 0;
+    var d = 0;
+    while (d < 4) {
+        m.prevHeld[d] = 0;
+        d = d + 1;
+    }
+    occupy(edits: m, m.hx, m.hy, G_HATTIE);
+    # the wardens: up at the top, riding away from her
+    m.nw = m.level;
+    if (m.nw > MAXW) { m.nw = MAXW; }
+    m.wspeed = 26;
+    if (m.level == 2) { m.wspeed = 30; }
+    if (m.level >= 3) { m.wspeed = 33 + (m.level - 3) * 2; }
+    if (m.wspeed > 40) { m.wspeed = 40; }
+    var w = 0;
+    while (w < MAXW) {
+        m.wlive[w] = 0;
+        m.wdeadT[w] = 0;
+        m.wacc[w] = 0;
+        m.wcol[w] = (w + m.level - 1) % 4;
+        if (w == 0) {
+            m.wx[w] = 27;
+            m.wy[w] = 14;
+            m.wdir[w] = P_UP;
+        } else if (w == 1) {
+            m.wx[w] = 10;
+            m.wy[w] = 12;
+            m.wdir[w] = P_LEFT;
+        } else {
+            m.wx[w] = 45;
+            m.wy[w] = 12;
+            m.wdir[w] = P_RIGHT;
+        }
+        if (w < m.nw) {
+            m.wlive[w] = 1;
+            occupy(edits: m, m.wx[w], m.wy[w], 3 + w);
+        }
+        w = w + 1;
+    }
+    var k = 0;
+    while (k < MAXP) {
+        m.ql[k] = 0;
+        k = k + 1;
+    }
+    m.qNext = 0;
     return;
+}
+
+# --- one tick --------------------------------------------------------------------------------------------------------
+
+## New presses of the arrows queue turns (two at most, so a quick U of two turns works).
+safe func readKeys(edits m: CycleGame, reads p: Pad): void {
+    var d = 0;
+    while (d < 4) {
+        let h = p.held[d];
+        if (h != 0 and m.prevHeld[d] == 0) {
+            if (m.turnN < 2) {
+                m.turnQ[m.turnN] = d;
+                m.turnN = m.turnN + 1;
+            } else {
+                m.turnQ[1] = d;
+            }
+        }
+        m.prevHeld[d] = h;
+        d = d + 1;
+    }
+    return;
+}
+
+## The next queued turn that is a real turn (not straight on, not back into herself).
+safe func takeTurn(edits m: CycleGame): void {
+    while (m.turnN > 0) {
+        let d = m.turnQ[0];
+        m.turnQ[0] = m.turnQ[1];
+        m.turnN = m.turnN - 1;
+        if (d != m.hdir and d != opposite(m.hdir)) {
+            m.hdir = d;
+            fxPush(edits: m.fx, BX_TURN);
+            return;
+        }
+    }
+    return;
+}
+
+## Hattie moves on one cell; false when she crashed.
+safe func hattieStep(edits m: CycleGame): bool {
+    takeTurn(edits: m);
+    let nx = m.hx + dxOf(m.hdir);
+    let ny = m.hy + dyOf(m.hdir);
+    if (not isOpen(m, nx, ny)) {
+        m.crashX = m.hx * CELL + 2 + dxOf(m.hdir) * 3;
+        m.crashY = AY + m.hy * CELL + 2 + dyOf(m.hdir) * 3;
+        return false;
+    }
+    joinCells(edits: m, m.hx, m.hy, m.hdir);
+    let k = m.link[ny * GC + nx];
+    occupy(edits: m, nx, ny, G_HATTIE);
+    m.link[ny * GC + nx] = k;
+    m.hx = nx;
+    m.hy = ny;
+    if (rnd(edits: m, 3) == 0) {
+        puff(edits: m, m.hx * CELL + 2 - dxOf(m.hdir) * 10, AY + m.hy * CELL + 2 - dyOf(m.hdir) * 10,
+            rgb(225, 185, 130), 1, 8, 10);
+    }
+    return true;
+}
+
+## Warden i chooses where to ride next: keep on while the way is clear, look for room when it is not, sometimes cut
+## across toward Hattie, sometimes wander, and now and then misjudge.
+safe func wardenThink(edits m: CycleGame, i: int): void {
+    let x = m.wx[i];
+    let y = m.wy[i];
+    let d = m.wdir[i];
+    let look = 5 + m.level;
+    let fwd = runLen(m, x, y, d, look);
+    var react = 2 + rnd(edits: m, 3);
+    if (m.level >= 2) { react = react + 1; }
+    var mistake = 18 - (m.level - 1) * 5;
+    if (mistake < 5) { mistake = 5; }
+    let fwdRoom = space(edits: m, x + dxOf(d), y + dyOf(d), 70);
+    if (fwd < react or fwdRoom < 60) {
+        # pick a way out
+        let l = leftOf(d);
+        let r = rightOf(d);
+        let ln = runLen(m, x, y, l, look);
+        let rn = runLen(m, x, y, r, look);
+        if (rnd(edits: m, 100) < mistake) {
+            # a misjudgement: the first open way that comes to mind, room or no room (or none at all)
+            if (fwd == 0 and rnd(edits: m, 4) == 0) { return; }
+            var opts: list[int] = [];
+            if (fwd > 0) { opts.push(d); }
+            if (ln > 0) { opts.push(l); }
+            if (rn > 0) { opts.push(r); }
+            if (opts.length() > 0) { m.wdir[i] = opts[rnd(edits: m, opts.length())]; }
+            return;
+        }
+        var best = d;
+        var bestS = -1;
+        if (fwd > 0) { bestS = fwdRoom * 10 + fwd; }
+        if (ln > 0) {
+            let s = space(edits: m, x + dxOf(l), y + dyOf(l), 70) * 10 + ln;
+            if (s > bestS or (s == bestS and rnd(edits: m, 2) == 0)) {
+                best = l;
+                bestS = s;
+            }
+        }
+        if (rn > 0) {
+            let s = space(edits: m, x + dxOf(r), y + dyOf(r), 70) * 10 + rn;
+            if (s > bestS or (s == bestS and rnd(edits: m, 2) == 0)) {
+                best = r;
+                bestS = s;
+            }
+        }
+        m.wdir[i] = best;
+        return;
+    }
+    # the way is clear: perhaps cut across toward where Hattie is heading
+    var cut = 3 + m.level;
+    let roll = rnd(edits: m, 100);
+    if (roll < cut) {
+        let tx = m.hx + dxOf(m.hdir) * 6;
+        let ty = m.hy + dyOf(m.hdir) * 6;
+        var want = d;
+        if (d == P_UP or d == P_DOWN) {
+            if (tx > x + 2) { want = P_RIGHT; }
+            if (tx < x - 2) { want = P_LEFT; }
+        } else {
+            if (ty > y + 2) { want = P_DOWN; }
+            if (ty < y - 2) { want = P_UP; }
+        }
+        if (want != d and runLen(m, x, y, want, 5) >= 5 and space(edits: m, x + dxOf(want), y + dyOf(want), 70) >= 60) {
+            m.wdir[i] = want;
+        }
+    } else if (roll < cut + 3) {
+        var want = leftOf(d);
+        if (rnd(edits: m, 2) == 0) { want = rightOf(d); }
+        if (runLen(m, x, y, want, 6) >= 6 and space(edits: m, x + dxOf(want), y + dyOf(want), 70) >= 60) {
+            m.wdir[i] = want;
+        }
+    }
+    return;
+}
+
+safe func wardenCrash(edits m: CycleGame, i: int): void {
+    m.wlive[i] = 0;
+    m.wdeadT[i] = 1;
+    m.score = m.score + 250;
+    let d = m.wdir[i];
+    boom(edits: m, m.wx[i] * CELL + 2 + dxOf(d) * 3, AY + m.wy[i] * CELL + 2 + dyOf(d) * 3);
+    return;
+}
+
+safe func wardenStep(edits m: CycleGame, i: int): void {
+    wardenThink(edits: m, i);
+    let d = m.wdir[i];
+    let nx = m.wx[i] + dxOf(d);
+    let ny = m.wy[i] + dyOf(d);
+    if (not isOpen(m, nx, ny)) {
+        wardenCrash(edits: m, i);
+        return;
+    }
+    joinCells(edits: m, m.wx[i], m.wy[i], d);
+    let k = m.link[ny * GC + nx];
+    occupy(edits: m, nx, ny, 3 + i);
+    m.link[ny * GC + nx] = k;
+    m.wx[i] = nx;
+    m.wy[i] = ny;
+    return;
+}
+
+## A crashed warden's trail fades out and leaves the arena.
+safe func fadeStep(edits m: CycleGame): void {
+    var i = 0;
+    while (i < MAXW) {
+        if (m.wdeadT[i] > 0 and m.wdeadT[i] <= FADE_T) {
+            m.wdeadT[i] = m.wdeadT[i] + 1;
+            if (m.wdeadT[i] > FADE_T) {
+                var c = 0;
+                while (c < NCELL) {
+                    if (m.grid[c] == 3 + i) {
+                        m.grid[c] = G_OPEN;
+                        m.link[c] = 0;
+                    }
+                    c = c + 1;
+                }
+            }
+        }
+        i = i + 1;
+    }
+    return;
+}
+
+func wardensLeft(reads m: CycleGame): int {
+    var n = 0;
+    var i = 0;
+    while (i < m.nw) {
+        if (m.wlive[i] != 0) { n = n + 1; }
+        i = i + 1;
+    }
+    return n;
 }
 
 pub safe func cycleTick(edits m: CycleGame, reads p: Pad): int {
     m.t = m.t + 1;
-    if (p.fire) {
-        m.score = 500;
-        fxPush(edits: m.fx, BX_GOAL);
-        return BONUS_WON;
+    m.phaseT = m.phaseT + 1;
+    particlesStep(edits: m);
+    fadeStep(edits: m);
+    if (m.phase == PH_READY) {
+        readKeys(edits: m, p);
+        if (m.phaseT >= READY_T) {
+            m.phase = PH_PLAY;
+            m.phaseT = 0;
+        }
+        return BONUS_RUN;
     }
-    if (p.held[P_DOWN] != 0) { return BONUS_LOST; }
+    if (m.phase == PH_WON) {
+        if (m.phaseT % 6 == 0) {
+            var c = rgb(255, 150, 190);
+            let k = rnd(edits: m, 3);
+            if (k == 1) { c = rgb(255, 225, 60); }
+            if (k == 2) { c = rgb(255, 255, 255); }
+            puff(edits: m, m.hx * CELL + 2, AY + m.hy * CELL - 10, c, 4, 30, 20);
+        }
+        if (m.phaseT >= WON_T) { return BONUS_WON; }
+        return BONUS_RUN;
+    }
+    if (m.phase == PH_LOST) {
+        if (m.phaseT >= LOST_T) { return BONUS_LOST; }
+        return BONUS_RUN;
+    }
+    # play
+    m.playT = m.playT + 1;
+    readKeys(edits: m, p);
+    m.hacc = m.hacc + HATTIE_SPEED;
+    if (m.hacc >= STEP) {
+        m.hacc = m.hacc - STEP;
+        if (not hattieStep(edits: m)) {
+            puff(edits: m, m.crashX, m.crashY, rgb(215, 170, 110), 16, 36, 22);
+            puff(edits: m, m.crashX, m.crashY, rgb(255, 150, 190), 6, 30, 16);
+            fxPush(edits: m.fx, BX_BOOM);
+            m.phase = PH_LOST;
+            m.phaseT = 0;
+            return BONUS_RUN;
+        }
+    }
+    var i = 0;
+    while (i < m.nw) {
+        if (m.wlive[i] != 0) {
+            m.wacc[i] = m.wacc[i] + m.wspeed;
+            if (m.wacc[i] >= STEP) {
+                m.wacc[i] = m.wacc[i] - STEP;
+                wardenStep(edits: m, i);
+            }
+        }
+        i = i + 1;
+    }
+    if (wardensLeft(m) == 0 or m.playT >= PLAY_T) {
+        m.timeUp = wardensLeft(m) > 0;
+        fxPush(edits: m.fx, BX_GOAL);
+        m.phase = PH_WON;
+        m.phaseT = 0;
+    }
     return BONUS_RUN;
 }
 
+# --- sprites (drawn facing up; turned to face the bike's way) ---------------------------------------------------------
+
+## Sprite rows: 0 Hattie on her scooter-bike, 1 a warden on his, 2 Hattie dazed, 3 Hattie cheering.
+func spr(id: int, r: int): string {
+    if (id == 0) {
+        if (r == 0) { return "....kkk...."; }
+        if (r == 1) { return "...mmmmm..."; }
+        if (r == 2) { return "LL.mwwwm.LL"; }
+        if (r == 3) { return ".pLLmmmLLp."; }
+        if (r == 4) { return "..ppdpdpp.."; }
+        if (r == 5) { return "..ppppppp.."; }
+        if (r == 6) { return "..pwkpkwp.."; }
+        if (r == 7) { return ".dpppppppd."; }
+        if (r == 8) { return "fffpppppp.."; }
+        if (r == 9) { return "fyfpppppp.."; }
+        if (r == 10) { return "fffpppppp.."; }
+        if (r == 11) { return "..ppppppp.."; }
+        if (r == 12) { return "...mmmmm..."; }
+        if (r == 13) { return "...mmmmm..."; }
+        return "....kkk....";
+    }
+    if (id == 1) {
+        if (r == 0) { return "....kkk...."; }
+        if (r == 1) { return "...LLLLL..."; }
+        if (r == 2) { return "LL.LwwwL.LL"; }
+        if (r == 3) { return ".sLLuuuLLs."; }
+        if (r == 4) { return "..uuuuuuu.."; }
+        if (r == 5) { return ".hhhhhhhhh."; }
+        if (r == 6) { return "hhhHHHHHhhh"; }
+        if (r == 7) { return "hhHhhhhhHhh"; }
+        if (r == 8) { return "hhHhhhhhHhh"; }
+        if (r == 9) { return "hhhHHHHHhhh"; }
+        if (r == 10) { return ".hhhhhhhhh."; }
+        if (r == 11) { return "..uuuuuuu.."; }
+        if (r == 12) { return "...LLLLL..."; }
+        if (r == 13) { return "...LLLLL..."; }
+        return "....kkk....";
+    }
+    if (id == 2) {
+        if (r == 0) { return "......fff......."; }
+        if (r == 1) { return ".....ffyff......"; }
+        if (r == 2) { return "...dd.fff..dd..."; }
+        if (r == 3) { return "...pppppppppp..."; }
+        if (r == 4) { return "..pkpkppppkpkp.."; }
+        if (r == 5) { return "..ppkppppppkpp.."; }
+        if (r == 6) { return "..pkpkppppkpkp.."; }
+        if (r == 7) { return ".pppppppppppppp."; }
+        if (r == 8) { return "pp.pppppkkppp.pp"; }
+        if (r == 9) { return "p..ppppkwwkpp..p"; }
+        if (r == 10) { return "....pp....pp...."; }
+        return "...ddd....ddd...";
+    }
+    if (r == 0) { return "......fff......."; }
+    if (r == 1) { return ".....ffyff......"; }
+    if (r == 2) { return "pp.dd.fff..dd.pp"; }
+    if (r == 3) { return ".p.pppppppppp.p."; }
+    if (r == 4) { return "..ppkppppppkpp.."; }
+    if (r == 5) { return "..ppwkppppwkpp.."; }
+    if (r == 6) { return "..pppppppppppp.."; }
+    if (r == 7) { return ".pppkppppppkppp."; }
+    if (r == 8) { return "...pppwwwwppp..."; }
+    if (r == 9) { return "...pppppppppp..."; }
+    if (r == 10) { return "...pp......pp..."; }
+    return "..ddd......ddd..";
+}
+
+func sprW(id: int): int {
+    if (id <= 1) { return 11; }
+    return 16;
+}
+
+func sprH(id: int): int {
+    if (id <= 1) { return 15; }
+    return 12;
+}
+
+func cpal(ch: int, shirt: int): int {
+    if (ch == 117) { return shirt; }                # u  the warden's shirt
+    if (ch == 72) { return rgb(105, 75, 40); }      # H  the hat's band
+    if (ch == 109) { return rgb(255, 85, 165); }    # m  Hattie's scooter
+    return pal(ch);
+}
+
+## Sprite `id` with its top-left at (x0, y0), turned to face `dir`, colours at `pct` percent.
+safe func drawSpr(edits s: Screen, id: int, x0: int, y0: int, dir: int, shirt: int, pct: int): void {
+    let w = sprW(id);
+    let h = sprH(id);
+    var sy = 0;
+    while (sy < h) {
+        let row = spr(id, sy);
+        var sx = 0;
+        while (sx < w) {
+            var c = cpal(row.byteAt(sx), shirt);
+            if (c >= 0) {
+                if (pct != 100) { c = dim(c, pct); }
+                var dx = sx;
+                var dy = sy;
+                if (dir == P_DOWN) {
+                    dx = w - 1 - sx;
+                    dy = h - 1 - sy;
+                } else if (dir == P_RIGHT) {
+                    dx = h - 1 - sy;
+                    dy = sx;
+                } else if (dir == P_LEFT) {
+                    dx = sy;
+                    dy = w - 1 - sx;
+                }
+                put(edits: s, x0 + dx, y0 + dy, c);
+            }
+            sx = sx + 1;
+        }
+        sy = sy + 1;
+    }
+    return;
+}
+
+## A bike sprite whose front is at the leading edge of cell (cx, cy), nudged `ahead` px on along its way.
+safe func drawBike(edits s: Screen, id: int, cx: int, cy: int, dir: int, ahead: int, shirt: int, pct: int): void {
+    let x = cx * CELL + dxOf(dir) * ahead;
+    let y = AY + cy * CELL + dyOf(dir) * ahead;
+    if (dir == P_UP) { drawSpr(edits: s, id, x - 3, y - 1, dir, shirt, pct); }
+    else if (dir == P_DOWN) { drawSpr(edits: s, id, x - 3, y - 10, dir, shirt, pct); }
+    else if (dir == P_RIGHT) { drawSpr(edits: s, id, x - 10, y - 3, dir, shirt, pct); }
+    else { drawSpr(edits: s, id, x - 1, y - 3, dir, shirt, pct); }
+    return;
+}
+
+## A ring outline of radius r.
+safe func ring(edits s: Screen, cx: int, cy: int, r: int, c: int): void {
+    var dy = 0 - r;
+    while (dy <= r) {
+        var dx = 0 - r;
+        while (dx <= r) {
+            let e = dx * dx + dy * dy - r * r;
+            if (e <= r and e > 0 - r) { put(edits: s, cx + dx, cy + dy, c); }
+            dx = dx + 1;
+        }
+        dy = dy + 1;
+    }
+    return;
+}
+
+## A little four-point star.
+safe func star(edits s: Screen, x: int, y: int, c: int): void {
+    put(edits: s, x, y, rgb(255, 255, 255));
+    put(edits: s, x - 1, y, c);
+    put(edits: s, x + 1, y, c);
+    put(edits: s, x, y - 1, c);
+    put(edits: s, x, y + 1, c);
+    return;
+}
+
+# --- drawing ---------------------------------------------------------------------------------------------------------
+
+safe func drawTrails(edits m: CycleGame, edits s: Screen): void {
+    let hGlow = rgb(200, 70, 140);
+    let hCore = rgb(255, 205, 235);
+    var i = 0;
+    while (i < NCELL) {
+        let v = m.grid[i];
+        if (v >= G_HATTIE) {
+            let x = (i % GC) * CELL;
+            let y = AY + (i / GC) * CELL;
+            var glow = hGlow;
+            var core = hCore;
+            if (v > G_HATTIE) {
+                let w = v - 3;
+                core = trailCol(m.wcol[w]);
+                glow = dim(core, 55);
+                if (m.wdeadT[w] > 0) {
+                    # a crashed warden's trail blinks out, faster and faster
+                    let per = 2 + (FADE_T - m.wdeadT[w]) / 8;
+                    if ((m.wdeadT[w] / per) % 2 == 1) { core = -1; }
+                }
+            }
+            if (core >= 0) {
+                fill(edits: s, x, y, CELL, CELL, glow);
+                fill(edits: s, x + 1, y + 1, 2, 2, core);
+                let k = m.link[i];
+                if (k % 2 == 1) { fill(edits: s, x + 3, y + 1, 1, 2, core); }
+                if ((k / 2) % 2 == 1) { fill(edits: s, x, y + 1, 1, 2, core); }
+                if ((k / 4) % 2 == 1) { fill(edits: s, x + 1, y, 2, 1, core); }
+                if ((k / 8) % 2 == 1) { fill(edits: s, x + 1, y + 3, 2, 1, core); }
+            }
+        }
+        i = i + 1;
+    }
+    return;
+}
+
+safe func drawParticles(edits m: CycleGame, edits s: Screen): void {
+    var k = 0;
+    while (k < MAXP) {
+        if (m.ql[k] > 0) {
+            var c = m.qc[k];
+            if (m.ql[k] < 10) { c = dim(c, 50 + m.ql[k] * 5); }
+            let x = m.qx[k] / 16;
+            let y = m.qy[k] / 16;
+            if (y >= HUD_H) {
+                put(edits: s, x, y, c);
+                if (m.ql[k] > 12) { put(edits: s, x + 1, y, c); put(edits: s, x, y + 1, c); }
+            }
+        }
+        k = k + 1;
+    }
+    return;
+}
+
+## The strip under the main bar: the countdown clock and a hat for each warden still riding.
+safe func drawStrip(edits m: CycleGame, edits s: Screen): void {
+    var left = PLAY_T - m.playT;
+    if (left < 0) { left = 0; }
+    let secs = (left + 59) / 60;
+    var tc = rgb(255, 245, 220);
+    if (secs <= 10 and m.phase == PH_PLAY and (m.t / 15) % 2 == 0) { tc = rgb(255, 225, 60); }
+    text(edits: s, "TIME " + secs.to_string(), 4, 14, tc, 1);
+    text(edits: s, "WARDENS", 120, 14, rgb(255, 235, 200), 1);
+    var i = 0;
+    while (i < m.nw) {
+        let x = 166 + i * 14;
+        var hat = rgb(205, 175, 105);
+        var band = rgb(105, 75, 40);
+        if (m.wlive[i] == 0) {
+            hat = rgb(110, 80, 70);
+            band = rgb(70, 45, 40);
+        }
+        fill(edits: s, x, 18, 11, 3, hat);
+        fill(edits: s, x + 2, 15, 7, 4, hat);
+        fill(edits: s, x + 2, 18, 7, 1, band);
+        if (m.wlive[i] == 0) {
+            # crossed out
+            var j = 0;
+            while (j < 9) {
+                put(edits: s, x + 1 + j, 14 + j - (j / 2), rgb(230, 60, 50));
+                j = j + 1;
+            }
+        }
+        i = i + 1;
+    }
+    return;
+}
+
+## Hattie: riding, cheering on her bike, or tumbled off and seeing stars.
+safe func drawHattie(edits m: CycleGame, edits s: Screen): void {
+    if (m.phase == PH_LOST) {
+        let t = m.phaseT;
+        # the bike lies tipped over where it crashed
+        drawBike(edits: s, 0, m.hx, m.hy, rightOf(m.hdir), 0, 0, 70);
+        # she flies back off it, tumbling, then sits up dazed
+        let back = opposite(m.hdir);
+        var f = t;
+        if (f > 24) { f = 24; }
+        var side = rightOf(m.hdir);
+        let tx = m.hx + dxOf(side) * 6;
+        let ty = m.hy + dyOf(side) * 6;
+        if (tx < FENCE or ty < FENCE or tx >= GC - FENCE or ty >= GR - FENCE) { side = leftOf(m.hdir); }
+        let cx = m.crashX + dxOf(back) * (f * 2) / 3 + dxOf(side) * (f / 2);
+        var cy = m.crashY + dyOf(back) * (f * 2) / 3 + dyOf(side) * (f / 2);
+        if (t < 24) { cy = cy - (12 * t - t * t / 2) / 6; }
+        var dir = P_UP;
+        if (t < 24) {
+            let ph = (t / 4) % 4;
+            if (ph == 1) { dir = P_RIGHT; }
+            if (ph == 2) { dir = P_DOWN; }
+            if (ph == 3) { dir = P_LEFT; }
+        }
+        var ox = cx - 8;
+        var oy = cy - 6;
+        if (dir == P_RIGHT or dir == P_LEFT) {
+            ox = cx - 6;
+            oy = cy - 8;
+        }
+        drawSpr(edits: s, 2, ox, oy, dir, 0, 100);
+        if (t >= 24) {
+            # stars round her head
+            var k = 0;
+            while (k < 3) {
+                let a = (t * 2 + k * 40) % 120;
+                var sx = 0;
+                var sy = 0;
+                # a cheap ellipse: a point that walks round a 9 x 3 box
+                if (a < 30) {
+                    sx = -9 + (a * 18) / 30;
+                    sy = -3;
+                } else if (a < 60) {
+                    sx = 9;
+                    sy = -3 + ((a - 30) * 6) / 30;
+                } else if (a < 90) {
+                    sx = 9 - ((a - 60) * 18) / 30;
+                    sy = 3;
+                } else {
+                    sx = -9;
+                    sy = 3 - ((a - 90) * 6) / 30;
+                }
+                star(edits: s, cx + sx, cy - 9 + sy, rgb(255, 225, 60));
+                k = k + 1;
+            }
+        }
+        return;
+    }
+    var ahead = (m.hacc * CELL) / STEP;
+    if (m.phase != PH_PLAY) { ahead = 0; }
+    drawBike(edits: s, 0, m.hx, m.hy, m.hdir, ahead, 0, 100);
+    if (m.phase == PH_WON) {
+        # she pops up off the seat, arms in the air
+        let hop = (m.phaseT / 8) % 2;
+        let cx = m.hx * CELL + 2;
+        var cy = AY + m.hy * CELL - 12 - hop * 3;
+        if (cy < AY + 8) { cy = AY + m.hy * CELL + 18 - hop * 3; }
+        drawSpr(edits: s, 3, cx - 8, cy - 6, P_UP, 0, 100);
+    }
+    return;
+}
+
 pub safe func cycleDraw(edits m: CycleGame, edits s: Screen): void {
-    clear(edits: s, rgb(20, 10, 40));
-    textC(edits: s, bonusName(B_CYCLE), 100, rgb(255, 225, 60), 1);
-    textC(edits: s, "STUB: SPACE WINS  DOWN LOSES", 120, rgb(200, 200, 220), 1);
+    if (not m.bgReady) { bgBuild(edits: m); }
+    var i = 0;
+    while (i < GPIX) {
+        s.fb[i] = m.bg[i];
+        i = i + 1;
+    }
+    drawTrails(edits: m, edits: s);
+    # the wardens' bikes (a crashed one lies scorched until its trail is gone)
+    var w = 0;
+    while (w < m.nw) {
+        let shirt = shirtCol(m.wcol[w]);
+        if (m.wlive[w] != 0) {
+            var ahead = (m.wacc[w] * CELL) / STEP;
+            if (m.phase != PH_PLAY) { ahead = 0; }
+            drawBike(edits: s, 1, m.wx[w], m.wy[w], m.wdir[w], ahead, shirt, 100);
+        } else if (m.wdeadT[w] > 0 and m.wdeadT[w] <= FADE_T) {
+            let cx = m.wx[w] * CELL + 2;
+            let cy = AY + m.wy[w] * CELL + 2;
+            let r = 3 + m.wdeadT[w] / 3;
+            if (m.wdeadT[w] < 30) { ring(edits: s, cx, cy, r, dim(rgb(225, 185, 130), 100 - m.wdeadT[w] * 3)); }
+            drawBike(edits: s, 1, m.wx[w], m.wy[w], rightOf(m.wdir[w]), 0, shirt, 45);
+        }
+        w = w + 1;
+    }
+    drawHattie(edits: m, edits: s);
+    drawParticles(edits: m, edits: s);
+    drawStrip(edits: m, edits: s);
+    # the words
+    if (m.phase == PH_READY) {
+        let n = 3 - m.phaseT / 40;
+        let hx = m.hx * CELL + 2;
+        let hy = AY + m.hy * CELL + 2;
+        ring(edits: s, hx, hy, 12 + (m.phaseT % 40) / 5, rgb(255, 150, 190));
+        textC(edits: s, "GET SET", 84, rgb(255, 245, 220), 2);
+        textC(edits: s, n.to_string(), 104, rgb(255, 225, 60), 4);
+        textC(edits: s, "ARROWS TURN  DON'T HIT A TRAIL", 140, rgb(255, 245, 220), 1);
+    } else if (m.phase == PH_PLAY and m.playT < 40) {
+        textC(edits: s, "GO!", 104, rgb(255, 225, 60), 4);
+    } else if (m.phase == PH_WON) {
+        if (m.timeUp) { textC(edits: s, "SHE OUTLASTED THEM!", 100, rgb(255, 225, 60), 1); }
+        else { textC(edits: s, "ALL WARDENS DOWN!", 100, rgb(255, 225, 60), 1); }
+    } else if (m.phase == PH_LOST) {
+        textC(edits: s, "CRASH!", 100, rgb(255, 120, 100), 2);
+    }
     return;
 }
 
