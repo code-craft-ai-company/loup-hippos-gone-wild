@@ -666,7 +666,10 @@ safe func soundsInit(edits g: Game): void {
 
 safe func bsfx(edits g: Game, id: int): void {
     if (id >= 0 and id < NBX) {
-        play(edits: g.mix, g.audioT, g.seq, g.bsnd[id], 70);
+        # the shot fires constantly in some games: keep it in the background
+        var gain = 70;
+        if (id == BX_SHOOT) { gain = 35; }
+        play(edits: g.mix, g.audioT, g.seq, g.bsnd[id], gain);
         g.seq = g.seq + 1;
     }
     return;
@@ -1831,6 +1834,11 @@ safe func gameFrame(edits g: Game, reads fi: FrameInputs, now: int): Result[Dama
         match e {
             InputEvent.KeyDown(k, m, r) => { onKey(edits: g, k, true, r); }
             InputEvent.KeyUp(k, m) => { onKey(edits: g, k, false, false); }
+            InputEvent.FocusOut => {
+                # the window lost the keyboard: its key-ups will never come, so let go of everything and pause
+                releaseKeys(edits: g);
+                if (g.state == ST_PLAY or g.state == ST_BONUS) { g.paused = true; }
+            }
             _ => {}
         }
         match g_sink {
