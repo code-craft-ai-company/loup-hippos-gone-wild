@@ -1,39 +1,1474 @@
 @mode(host.native)
 
-# rhino — bonus game B_RHINO (see bonus.loup). A STUB until the real game lands: Space wins, Down loses.
+# rhino — bonus game B_RHINO, RHINO RAMPAGE (see bonus.loup): a climbing platformer on a sandstone cliff.
+#
+# Six flat rock ledges stick out of a cliff face under a baobab tree, with gaps between their pieces, joined by rope
+# ladders and vines that alternate sides (a few are snapped and lead nowhere), so Hattie has to cross every ledge.
+# A big grumpy rhino stomps along the top ledge and kicks logs and coconuts off it. Logs roll along the ledges, drop
+# through the gaps (turning back each time they land) and now and then down a ladder; coconuts bounce down.
+# Left / Right walk, Up / Down climb, Space jumps (clearing a log scores 100). The mango on the middle ledge makes
+# Hattie charge for 6 seconds, smashing the logs she runs into (300 each). Reach the top and run into the rhino: he
+# loses his footing and tumbles off the cliff (1000). She can take one hit (two hearts); a second hit, or a fall of
+# more than one ledge, ends the round.
 
-from hippos.arcade import (Screen, GW, GH, rgb, fill, clear, textC);
-from hippos.bonus import (Pad, Fx, fxPush, BONUS_RUN, BONUS_WON, BONUS_LOST, P_DOWN, BX_GOAL, B_RHINO, bonusName);
+from hippos.arcade import (Screen, GW, GH, GPIX, rgb, dim, put, fill, disc, text, textC);
+from hippos.bonus import (Pad, Fx, fxPush, BONUS_RUN, BONUS_WON, BONUS_LOST, P_RIGHT, P_LEFT, P_UP, P_DOWN, BX_JUMP,
+    BX_STEP, BX_ROLL, BX_HIT, BX_BOOM, BX_GOAL, BX_PICKUP, spRow, spRowC, boxHit, lcg, lcgBelow);
+
+const PH_READY: int = 0;
+const PH_PLAY: int = 1;
+const PH_WIN: int = 2;
+const PH_LOSE: int = 3;
+const READY_T: int = 75;
+
+# Hattie's states
+const H_WALK: int = 0;
+const H_CLIMB: int = 1;
+const H_AIR: int = 2;
+
+# the things the rhino kicks: their states
+const O_ROLL: int = 1;
+const O_FALL: int = 2;
+const O_LADDER: int = 3;
+const O_COCO: int = 4;
+const NOBJ: int = 16;
+const NPART: int = 64;
+const NPOP: int = 4;
+const NLAD: int = 8;
+
+const CHARGE_T: int = 360;
+const BLINK_T: int = 100;
+const R_MIN: int = 52;
+const R_MAX: int = 156;
+const TOP: int = 5;
+const MANGO_X: int = 112;
+const MANGO_L: int = 3;
+
+# sprite ids (rows in RhinoGame.rows; spS gives each one's first row)
+const S_WALK_A: int = 0;
+const S_WALK_B: int = 1;
+const S_JUMP: int = 2;
+const S_CLIMB_A: int = 3;
+const S_CLIMB_B: int = 4;
+const S_DANCE_A: int = 5;
+const S_DANCE_B: int = 6;
+const S_RHINO: int = 7;
+const S_RLEG_A: int = 8;
+const S_RLEG_B: int = 9;
+const S_RLEG_UP: int = 10;
+const S_MANGO: int = 11;
+const S_HEART: int = 12;
 
 pub unique class RhinoGame {
     pub var fx: Fx = Fx();
     pub var t: int = 0;
     pub var level: int = 1;
     pub var score: int = 0;
+    pub var rng: int = 1;
+    pub var phase: int = 0;
+    pub var pt: int = 0;
+    pub var endKind: int = 0;
+    # difficulty
+    pub var kickEvery: int = 170;
+    pub var logSpd: int = 10;
+    pub var ladChance: int = 20;
+    pub var cocoChance: int = 10;
+    pub var rSpd: int = 9;
+    # Hattie (x16 fixed point; hy is her feet)
+    pub var hx: int = 0;
+    pub var hy: int = 0;
+    pub var hvy: int = 0;
+    pub var hjvx: int = 0;
+    pub var hst: int = 0;
+    pub var hled: int = 0;
+    pub var hlad: int = 0;
+    pub var hface: int = 1;
+    pub var hfrom: int = 0;
+    pub var hjled: int = 0;
+    pub var hearts: int = 2;
+    pub var blink: int = 0;
+    pub var charge: int = 0;
+    pub var walkT: int = 0;
+    pub var climbT: int = 0;
+    pub var mangoOn: bool = true;
+    # the rhino
+    pub var rx: int = 0;
+    pub var ry: int = 0;
+    pub var rvx: int = 0;
+    pub var rvy: int = 0;
+    pub var rdir: int = 1;
+    pub var rst: int = 0;
+    pub var rt: int = 0;
+    pub var rwalk: int = 0;
+    pub var kickT: int = 0;
+    pub var rLanded: int = 0;
+    # logs and coconuts
+    pub var oOn: buffer[int, 16];
+    pub var oKind: buffer[int, 16];
+    pub var oSt: buffer[int, 16];
+    pub var ox: buffer[int, 16];
+    pub var oy: buffer[int, 16];
+    pub var ovx: buffer[int, 16];
+    pub var ovy: buffer[int, 16];
+    pub var oLed: buffer[int, 16];
+    pub var oJmp: buffer[int, 16];
+    pub var oBn: buffer[int, 16];
+    pub var oBl: buffer[int, 16];
+    # particles (x16), and score pop-ups
+    pub var pLife: buffer[int, 64];
+    pub var px: buffer[int, 64];
+    pub var py: buffer[int, 64];
+    pub var pvx: buffer[int, 64];
+    pub var pvy: buffer[int, 64];
+    pub var pg: buffer[int, 64];
+    pub var pc: buffer[int, 64];
+    pub var popT: buffer[int, 4];
+    pub var popX: buffer[int, 4];
+    pub var popY: buffer[int, 4];
+    pub var popV: buffer[int, 4];
+    # sprites and the cached backdrop
+    pub var rows: list[string] = [];
+    pub var spS: buffer[int, 16];
+    pub var bg: buffer[int, 57344];
+    pub var bgReady: bool = false;
 }
 
+# --- the cliff -------------------------------------------------------------------------------------------------------
+
+## The surface (top) y of ledge i: 0 is the ground, 5 the rhino's ledge.
+func ledgeY(i: int): int {
+    return 244 - 36 * i;
+}
+
+## Is there rock under x on ledge i? The gaps are where logs drop through (and Hattie may fall).
+func solidAt(x: int, i: int): bool {
+    if (i == 0) { return true; }
+    if (i == 1) { return x >= 18; }
+    if (i == 2) { return x < 96 or (x >= 118 and x < 206); }
+    if (i == 3) { return x < 200; }
+    if (i == 4) { return (x >= 16 and x < 120) or x >= 142; }
+    if (i == 5) { return x >= 30 and x < 180; }
+    return false;
+}
+
+# the ladders and vines: centre x, bottom ledge (they reach the next one up), kind (0 rope, 1 vine), broken
+func ladX(k: int): int {
+    if (k == 0) { return 196; }
+    if (k == 1) { return 66; }
+    if (k == 2) { return 30; }
+    if (k == 3) { return 184; }
+    if (k == 4) { return 62; }
+    if (k == 5) { return 34; }
+    if (k == 6) { return 170; }
+    return 100;
+}
+
+func ladB(k: int): int {
+    if (k <= 1) { return 0; }
+    if (k == 2) { return 1; }
+    if (k <= 4) { return 2; }
+    if (k == 5) { return 3; }
+    return 4;
+}
+
+func ladVine(k: int): bool {
+    return k == 2 or k == 4 or k == 5;
+}
+
+func ladBroken(k: int): bool {
+    return k == 1 or k == 4 or k == 7;
+}
+
+## A whole ladder at px whose bottom is ledge b, or -1.
+func ladderAt(px: int, b: int): int {
+    var k = 0;
+    while (k < NLAD) {
+        if (not ladBroken(k) and ladB(k) == b) {
+            var d = px - ladX(k);
+            if (d < 0) { d = 0 - d; }
+            if (d <= 8) { return k; }
+        }
+        k = k + 1;
+    }
+    return -1;
+}
+
+## The ledge whose surface a thing falling at x from oy to ny (x16) lands on, or -1.
+func landing(x: int, oy: int, ny: int): int {
+    var i = TOP;
+    while (i >= 0) {
+        let s = ledgeY(i) * 16;
+        if (oy <= s and ny >= s and solidAt(x, i)) { return i; }
+        i = i - 1;
+    }
+    return -1;
+}
+
+func iabs(v: int): int {
+    if (v < 0) { return 0 - v; }
+    return v;
+}
+
+safe func rnd(edits m: RhinoGame, n: int): int {
+    m.rng = lcg(m.rng);
+    return lcgBelow(m.rng, n);
+}
+
+# --- sprites ---------------------------------------------------------------------------------------------------------
+
+safe func spBegin(edits m: RhinoGame, id: int): void {
+    m.spS[id] = m.rows.length();
+    return;
+}
+
+safe func r12(edits m: RhinoGame, r0: string, r1: string, r2: string, r3: string, r4: string, r5: string, r6: string,
+        r7: string, r8: string, r9: string, r10: string, r11: string): void {
+    m.rows.push(r0);
+    m.rows.push(r1);
+    m.rows.push(r2);
+    m.rows.push(r3);
+    m.rows.push(r4);
+    m.rows.push(r5);
+    m.rows.push(r6);
+    m.rows.push(r7);
+    m.rows.push(r8);
+    m.rows.push(r9);
+    m.rows.push(r10);
+    m.rows.push(r11);
+    return;
+}
+
+safe func r4(edits m: RhinoGame, r0: string, r1: string, r2: string, r3: string): void {
+    m.rows.push(r0);
+    m.rows.push(r1);
+    m.rows.push(r2);
+    m.rows.push(r3);
+    return;
+}
+
+safe func spritesInit(edits m: RhinoGame): void {
+    # Hattie side-on, facing right: two strides, and a jump with her legs tucked
+    spBegin(edits: m, S_WALK_A);
+    r12(edits: m,
+        "..........fff...",
+        ".........ffyff..",
+        "...pppp...fffdd.",
+        "..pppppppppkpppp",
+        ".ppppppppppwkppp",
+        "dppppppppppppppp",
+        ".pppppppppppppkp",
+        ".pppppppppppdddd",
+        ".ppppppppppppppp",
+        "..pppppppppppp..",
+        "..pp..pp...pp.pp",
+        "..dd..dd...dd.dd");
+    spBegin(edits: m, S_WALK_B);
+    r12(edits: m,
+        "..........fff...",
+        ".........ffyff..",
+        "...pppp...fffdd.",
+        "d.pppppppppkpppp",
+        "dppppppppppwkppp",
+        ".ppppppppppppppp",
+        ".pppppppppppppkp",
+        ".pppppppppppdddd",
+        ".ppppppppppppppp",
+        "..pppppppppppp..",
+        "...pp..pp...pp.p",
+        "...dd..dd...dd.d");
+    spBegin(edits: m, S_JUMP);
+    r12(edits: m,
+        "..........fff...",
+        ".........ffyff..",
+        "...pppp...fffdd.",
+        "d.pppppppppkpppp",
+        "dppppppppppwkppp",
+        ".ppppppppppppppp",
+        ".pppppppppppppkk",
+        ".pppppppppppwkkk",
+        ".ppppppppppppwkk",
+        "..pppppppppppp..",
+        "..pppp....pppp..",
+        "..dddd....dddd..");
+    # climbing, seen from behind: hands on the rails, flower on top, a little tail
+    spBegin(edits: m, S_CLIMB_A);
+    r12(edits: m,
+        ".pp..........pp.",
+        ".pp.dd....dd.pp.",
+        "..p.pppppfffp.p.",
+        "..pppppppfyfppp.",
+        "...ppppppfffpp..",
+        "...pppppppppp...",
+        "..pppppppppppp..",
+        "..pppppppppppp..",
+        "..pppppddppppp..",
+        "..dppppppppppd..",
+        "...pp......pp...",
+        "...dd......dd...");
+    spBegin(edits: m, S_CLIMB_B);
+    r12(edits: m,
+        ".pp.............",
+        ".pp.dd....dd.pp.",
+        "..p.pppppfffp.pp",
+        "..pppppppfyfppp.",
+        "...ppppppfffpp..",
+        "...pppppppppp...",
+        "..pppppppppppp..",
+        "..pppppppppppp..",
+        "..pppppddppppp..",
+        "..dppppppppppd..",
+        "...pp......dd...",
+        "...dd...........");
+    # cheering, facing out: arms out / arms up
+    spBegin(edits: m, S_DANCE_A);
+    r12(edits: m,
+        "......fff.......",
+        ".....ffyff......",
+        "...dd.fff..dd...",
+        "...pppppppppp...",
+        "..ppkppppppkpp..",
+        "..ppwkppppwkpp..",
+        "..pppppppppppp..",
+        ".pppkppppppkppp.",
+        "pp.pppwwwwppp.pp",
+        "p..pppppppppp..p",
+        "....pp....pp....",
+        "...ddd....ddd...");
+    spBegin(edits: m, S_DANCE_B);
+    r12(edits: m,
+        "......fff.......",
+        ".....ffyff......",
+        "pp.dd.fff..dd.pp",
+        ".p.pppppppppp.p.",
+        "..ppkppppppkpp..",
+        "..ppwkppppwkpp..",
+        "..pppppppppppp..",
+        ".pppkppppppkppp.",
+        "...pppwwwwppp...",
+        "...pppppppppp...",
+        "...pp......pp...",
+        "..ddd......ddd..");
+    # the rhino, facing right: body (16 rows), then 4 rows of legs (two strides, and kicking the air)
+    spBegin(edits: m, S_RHINO);
+    r12(edits: m,
+        "............................w...",
+        "...........................ww...",
+        "....................L.....wwl...",
+        "...................LlL...wwl....",
+        "........LLLLLLLLL..LlLL..wl.....",
+        ".....LLLlllllllllLLLLkLLwLLL....",
+        "...LLlllllllllllllllLLkkLlLLL...",
+        "..LlllllllllllllllllLLwkLlllLL..",
+        "k.LlllllllllllllllllLllllllllLL.",
+        ".kLllllllllllllllllllllllllllllL",
+        "..LlllllllllllllllllLllllllllkkL",
+        "..LllllllllllllllllllLlllllllllL");
+    r4(edits: m,
+        "..LLllllllllllllllllllLllllkkkL.",
+        "..LLLlllllllllllllllllLLLlllLL..",
+        "...LLLLlllllllllllLLLLLLLLLLL...",
+        "...LLLLLLLLLLLLLLLLLLLLLLLLL....");
+    spBegin(edits: m, S_RLEG_A);
+    r4(edits: m,
+        "...LLLL..LLLL......LLLL.LLLL....",
+        "...LLLL..LLLL......LLLL.LLLL....",
+        "...LLLL..LLLL......LLLL.LLLL....",
+        "...kkkk..kkkk......kkkk.kkkk....");
+    spBegin(edits: m, S_RLEG_B);
+    r4(edits: m,
+        "..LLLL....LLLL....LLLL...LLLL...",
+        ".LLLL......LLLL..LLLL.....LLLL..",
+        ".LLLL......LLLL..LLLL.....LLLL..",
+        ".kkkk......kkkk..kkkk.....kkkk..");
+    spBegin(edits: m, S_RLEG_UP);
+    r4(edits: m,
+        "..LLL.....LLL.....LLL.....LLL...",
+        ".LLL.......LLL...LLL.......LLL..",
+        "kkL.........Lkk.kkL.........Lkk.",
+        "kk...........kk.kk...........kk.");
+    # the mango and a heart
+    spBegin(edits: m, S_MANGO);
+    r4(edits: m,
+        ".....GG.",
+        "....Gg..",
+        "..oyyo..",
+        ".oyyyoo.");
+    r4(edits: m,
+        ".oyooooo",
+        ".ooooooo",
+        "..ooorr.",
+        "...rrr..");
+    spBegin(edits: m, S_HEART);
+    r4(edits: m,
+        ".rr.rr.",
+        "rwrrrrr",
+        "rrrrrrr",
+        ".rrrrr.");
+    m.rows.push("..rrr..");
+    m.rows.push("...r...");
+    return;
+}
+
+## Sprite `id` (n rows) from its top-left (x, y), mirrored when `flip`.
+safe func drawSp(reads m: RhinoGame, edits s: Screen, id: int, n: int, x: int, y: int, flip: bool): void {
+    let b = m.spS[id];
+    var r = 0;
+    while (r < n) {
+        spRow(edits: s, m.rows[b + r], x, y + r, 1, flip);
+        r = r + 1;
+    }
+    return;
+}
+
+## The same, upside down (the tumbling rhino).
+safe func drawSpUp(reads m: RhinoGame, edits s: Screen, id: int, n: int, x: int, y: int, flip: bool): void {
+    let b = m.spS[id];
+    var r = 0;
+    while (r < n) {
+        spRow(edits: s, m.rows[b + r], x, y + n - 1 - r, 1, flip);
+        r = r + 1;
+    }
+    return;
+}
+
+## A silhouette of sprite `id` in one colour.
+safe func drawSpC(reads m: RhinoGame, edits s: Screen, id: int, n: int, x: int, y: int, flip: bool, c: int): void {
+    let b = m.spS[id];
+    var r = 0;
+    while (r < n) {
+        spRowC(edits: s, m.rows[b + r], x, y + r, 1, flip, c);
+        r = r + 1;
+    }
+    return;
+}
+
+# --- effects ---------------------------------------------------------------------------------------------------------
+
+safe func spark(edits m: RhinoGame, x: int, y: int, vx: int, vy: int, life: int, grav: int, c: int): void {
+    var i = 0;
+    while (i < NPART) {
+        if (m.pLife[i] <= 0) {
+            m.pLife[i] = life;
+            m.px[i] = x;
+            m.py[i] = y;
+            m.pvx[i] = vx;
+            m.pvy[i] = vy;
+            m.pg[i] = grav;
+            m.pc[i] = c;
+            return;
+        }
+        i = i + 1;
+    }
+    return;
+}
+
+## A puff of n dust motes around (x, y) in screen px.
+safe func dust(edits m: RhinoGame, x: int, y: int, n: int, spread: int): void {
+    var k = 0;
+    while (k < n) {
+        let vx = rnd(edits: m, spread * 2 + 1) - spread;
+        let vy = 0 - rnd(edits: m, spread / 2 + 4) - 2;
+        var c = rgb(225, 195, 150);
+        if (k % 3 == 1) { c = rgb(190, 155, 115); }
+        if (k % 3 == 2) { c = rgb(245, 225, 190); }
+        spark(edits: m, x * 16 + rnd(edits: m, 64) - 32, y * 16, vx, vy, 22 + rnd(edits: m, 20), 0, c);
+        k = k + 1;
+    }
+    return;
+}
+
+## Wood chips (or coconut shell) flying from a smashed object at (x, y) px.
+safe func chips(edits m: RhinoGame, x: int, y: int, coco: bool): void {
+    var k = 0;
+    while (k < 8) {
+        var c = rgb(160, 100, 50);
+        if (k % 2 == 1) { c = rgb(215, 165, 105); }
+        if (coco) {
+            c = rgb(105, 65, 35);
+            if (k % 2 == 1) { c = rgb(250, 250, 240); }
+        }
+        spark(edits: m, x * 16, y * 16, rnd(edits: m, 49) - 24, 0 - 16 - rnd(edits: m, 24), 26 + rnd(edits: m, 12), 2, c);
+        k = k + 1;
+    }
+    return;
+}
+
+## A pop-up at (x, y) px: points, or -1 for "CHARGE!".
+safe func popup(edits m: RhinoGame, x: int, y: int, v: int): void {
+    var i = 0;
+    var best = 0;
+    var bestT = 100000;
+    while (i < NPOP) {
+        if (m.popT[i] < bestT) {
+            bestT = m.popT[i];
+            best = i;
+        }
+        i = i + 1;
+    }
+    m.popT[best] = 50;
+    m.popX[best] = x;
+    m.popY[best] = y;
+    m.popV[best] = v;
+    return;
+}
+
+safe func effectsTick(edits m: RhinoGame): void {
+    var i = 0;
+    while (i < NPART) {
+        if (m.pLife[i] > 0) {
+            m.pLife[i] = m.pLife[i] - 1;
+            m.px[i] = m.px[i] + m.pvx[i];
+            m.pvy[i] = m.pvy[i] + m.pg[i];
+            m.py[i] = m.py[i] + m.pvy[i];
+            if (m.pg[i] == 0) {
+                m.pvx[i] = (m.pvx[i] * 7) / 8;
+                m.pvy[i] = (m.pvy[i] * 7) / 8;
+            }
+        }
+        i = i + 1;
+    }
+    i = 0;
+    while (i < NPOP) {
+        if (m.popT[i] > 0) { m.popT[i] = m.popT[i] - 1; }
+        i = i + 1;
+    }
+    return;
+}
+
+# --- the round -------------------------------------------------------------------------------------------------------
+
 pub safe func rhinoStart(edits m: RhinoGame, seed: int, level: int): void {
+    if (m.rows.length() == 0) { spritesInit(edits: m); }
+    var lv = level;
+    if (lv < 1) { lv = 1; }
     m.t = 0;
-    m.level = level;
+    m.level = lv;
     m.score = 0;
+    m.rng = seed % 2147483647;
+    if (m.rng <= 0) { m.rng = 7919; }
+    m.phase = PH_READY;
+    m.pt = 0;
+    m.endKind = 0;
+    m.kickEvery = 170 - 25 * (lv - 1);
+    if (m.kickEvery < 60) { m.kickEvery = 60; }
+    m.logSpd = 10 + 3 * (lv - 1);
+    if (m.logSpd > 26) { m.logSpd = 26; }
+    m.ladChance = 20 + 10 * (lv - 1);
+    if (m.ladChance > 60) { m.ladChance = 60; }
+    m.cocoChance = 10 + 12 * (lv - 1);
+    if (m.cocoChance > 45) { m.cocoChance = 45; }
+    m.rSpd = 8 + lv;
+    m.hx = 16 * 16;
+    m.hy = ledgeY(0) * 16;
+    m.hvy = 0;
+    m.hjvx = 0;
+    m.hst = H_WALK;
+    m.hled = 0;
+    m.hlad = 0;
+    m.hface = 1;
+    m.hfrom = ledgeY(0);
+    m.hjled = 0;
+    m.hearts = 2;
+    m.blink = 0;
+    m.charge = 0;
+    m.walkT = 0;
+    m.climbT = 0;
+    m.mangoOn = true;
+    m.rx = 100 * 16;
+    m.ry = ledgeY(TOP) * 16;
+    m.rvx = 0;
+    m.rvy = 0;
+    m.rdir = 1;
+    m.rst = 0;
+    m.rt = 0;
+    m.rwalk = 0;
+    m.kickT = 40;
+    m.rLanded = 0;
+    var i = 0;
+    while (i < NOBJ) {
+        m.oOn[i] = 0;
+        i = i + 1;
+    }
+    i = 0;
+    while (i < NPART) {
+        m.pLife[i] = 0;
+        i = i + 1;
+    }
+    i = 0;
+    while (i < NPOP) {
+        m.popT[i] = 0;
+        i = i + 1;
+    }
+    m.fx.n = 0;
+    return;
+}
+
+## The rhino kicks a log (or a coconut) off his front foot.
+safe func kick(edits m: RhinoGame): void {
+    var i = 0;
+    while (i < NOBJ and m.oOn[i] != 0) { i = i + 1; }
+    if (i >= NOBJ) { return; }
+    m.oOn[i] = 1;
+    m.oJmp[i] = 0;
+    m.oBn[i] = 0;
+    m.oBl[i] = -1;
+    m.oLed[i] = TOP;
+    m.ox[i] = m.rx + m.rdir * 18 * 16;
+    m.oy[i] = ledgeY(TOP) * 16;
+    if (rnd(edits: m, 100) < m.cocoChance) {
+        m.oKind[i] = 1;
+        m.oSt[i] = O_COCO;
+        m.ovx[i] = m.rdir * (12 + rnd(edits: m, 8));
+        m.ovy[i] = 0 - 26;
+    } else {
+        m.oKind[i] = 0;
+        m.oSt[i] = O_ROLL;
+        m.ovx[i] = m.rdir * m.logSpd;
+        m.ovy[i] = 0;
+    }
+    fxPush(edits: m.fx, BX_ROLL);
+    dust(edits: m, m.ox[i] / 16, ledgeY(TOP), 5, 14);
+    return;
+}
+
+safe func rhinoAi(edits m: RhinoGame): void {
+    if (m.rst == 0) {
+        m.rx = m.rx + m.rdir * m.rSpd;
+        if (m.rx >= R_MAX * 16) {
+            m.rx = R_MAX * 16;
+            m.rdir = 0 - 1;
+        }
+        if (m.rx <= R_MIN * 16) {
+            m.rx = R_MIN * 16;
+            m.rdir = 1;
+        }
+        m.rwalk = m.rwalk + 1;
+        if (m.rwalk % 24 == 0) { dust(edits: m, m.rx / 16 - m.rdir * 10, ledgeY(TOP), 2, 8); }
+        if (m.phase == PH_PLAY) {
+            m.kickT = m.kickT - 1;
+            if (m.kickT <= 0) {
+                m.rst = 1;
+                m.rt = 0;
+            }
+        }
+    } else {
+        m.rt = m.rt + 1;
+        if (m.rt == 22) { kick(edits: m); }
+        if (m.rt >= 36) {
+            m.rst = 0;
+            m.kickT = m.kickEvery + rnd(edits: m, m.kickEvery / 2 + 1) - m.kickEvery / 4;
+            if (rnd(edits: m, 3) == 0) { m.rdir = 0 - m.rdir; }
+        }
+    }
+    return;
+}
+
+## Breaks object i (chips; points when Hattie smashed it while charging).
+safe func smash(edits m: RhinoGame, i: int, pts: int): void {
+    m.oOn[i] = 0;
+    var h = 4;
+    if (m.oKind[i] == 1) { h = 3; }
+    chips(edits: m, m.ox[i] / 16, m.oy[i] / 16 - h, m.oKind[i] == 1);
+    if (pts > 0) {
+        m.score = m.score + pts;
+        popup(edits: m, m.ox[i] / 16, m.oy[i] / 16 - 14, pts);
+        fxPush(edits: m.fx, BX_BOOM);
+    }
+    return;
+}
+
+safe func objectsTick(edits m: RhinoGame): void {
+    var i = 0;
+    while (i < NOBJ) {
+        if (m.oOn[i] != 0) {
+            let st = m.oSt[i];
+            if (st == O_ROLL) {
+                let oldx = m.ox[i];
+                m.ox[i] = m.ox[i] + m.ovx[i];
+                var x = m.ox[i] / 16;
+                if (m.oLed[i] > 0) {
+                    if (x < 5) {
+                        m.ox[i] = 5 * 16;
+                        m.ovx[i] = 0 - m.ovx[i];
+                    } else if (x > 219) {
+                        m.ox[i] = 219 * 16;
+                        m.ovx[i] = 0 - m.ovx[i];
+                    }
+                } else if (x < 0 - 10 or x > GW + 10) {
+                    m.oOn[i] = 0;
+                }
+                x = m.ox[i] / 16;
+                # now and then down a ladder
+                var k = 0;
+                while (k < NLAD and m.oSt[i] == O_ROLL and m.oOn[i] != 0) {
+                    if (not ladBroken(k) and ladB(k) + 1 == m.oLed[i]) {
+                        let lx = ladX(k) * 16;
+                        if ((oldx < lx and m.ox[i] >= lx) or (oldx > lx and m.ox[i] <= lx)) {
+                            if (rnd(edits: m, 100) < m.ladChance) {
+                                m.oSt[i] = O_LADDER;
+                                m.ox[i] = lx;
+                                m.oLed[i] = ladB(k);
+                            }
+                        }
+                    }
+                    k = k + 1;
+                }
+                if (m.oSt[i] == O_ROLL and m.oOn[i] != 0 and not solidAt(x, m.oLed[i])) {
+                    m.oSt[i] = O_FALL;
+                    m.ovy[i] = 0;
+                }
+            } else if (st == O_FALL) {
+                let oldy = m.oy[i];
+                m.ovy[i] = m.ovy[i] + 2;
+                if (m.ovy[i] > 48) { m.ovy[i] = 48; }
+                m.oy[i] = m.oy[i] + m.ovy[i];
+                m.ox[i] = m.ox[i] + m.ovx[i] / 3;
+                let l = landing(m.ox[i] / 16, oldy + 1, m.oy[i]);
+                if (l >= 0) {
+                    m.oy[i] = ledgeY(l) * 16;
+                    m.oLed[i] = l;
+                    m.oSt[i] = O_ROLL;
+                    m.ovx[i] = 0 - m.ovx[i];
+                    m.oJmp[i] = 0;
+                    dust(edits: m, m.ox[i] / 16, ledgeY(l), 3, 10);
+                }
+                if (m.oy[i] / 16 > GH + 16) { m.oOn[i] = 0; }
+            } else if (st == O_LADDER) {
+                m.oy[i] = m.oy[i] + 12;
+                if (m.oy[i] >= ledgeY(m.oLed[i]) * 16) {
+                    m.oy[i] = ledgeY(m.oLed[i]) * 16;
+                    m.oSt[i] = O_ROLL;
+                    m.oJmp[i] = 0;
+                    if (rnd(edits: m, 2) == 0) { m.ovx[i] = m.logSpd; } else { m.ovx[i] = 0 - m.logSpd; }
+                }
+            } else {
+                # a bouncing coconut
+                m.ox[i] = m.ox[i] + m.ovx[i];
+                let x = m.ox[i] / 16;
+                if (m.oy[i] / 16 < ledgeY(0) - 6) {
+                    if (x < 4 and m.ovx[i] < 0) { m.ovx[i] = 0 - m.ovx[i]; }
+                    if (x > 220 and m.ovx[i] > 0) { m.ovx[i] = 0 - m.ovx[i]; }
+                } else if (x < 0 - 10 or x > GW + 10) {
+                    m.oOn[i] = 0;
+                }
+                let oldy = m.oy[i];
+                m.ovy[i] = m.ovy[i] + 2;
+                if (m.ovy[i] > 48) { m.ovy[i] = 48; }
+                m.oy[i] = m.oy[i] + m.ovy[i];
+                if (m.ovy[i] > 0 and m.oOn[i] != 0) {
+                    let l = landing(m.ox[i] / 16, oldy + 1, m.oy[i]);
+                    if (l >= 0) {
+                        m.oy[i] = ledgeY(l) * 16;
+                        if (l == m.oBl[i]) { m.oBn[i] = m.oBn[i] + 1; } else {
+                            m.oBl[i] = l;
+                            m.oBn[i] = 1;
+                        }
+                        m.oLed[i] = l;
+                        m.oJmp[i] = 0;
+                        if (m.oBn[i] >= 4 and l > 0) { smash(edits: m, i, 0); } else { m.ovy[i] = 0 - 22; }
+                    }
+                }
+                if (m.oy[i] / 16 > GH + 16) { m.oOn[i] = 0; }
+            }
+        }
+        i = i + 1;
+    }
+    return;
+}
+
+## Hattie starts to fall or jump from the ledge she is on.
+safe func takeOff(edits m: RhinoGame, vy: int, vx: int): void {
+    m.hst = H_AIR;
+    m.hvy = vy;
+    m.hjvx = vx;
+    m.hfrom = ledgeY(m.hled);
+    m.hjled = m.hled;
+    return;
+}
+
+safe func lose(edits m: RhinoGame, kind: int): void {
+    m.phase = PH_LOSE;
+    m.pt = 0;
+    m.endKind = kind;
+    m.charge = 0;
+    m.blink = 0;
+    if (kind == 1) {
+        fxPush(edits: m.fx, BX_BOOM);
+        dust(edits: m, m.hx / 16, m.hy / 16, 10, 20);
+    } else {
+        fxPush(edits: m.fx, BX_HIT);
+    }
+    return;
+}
+
+func clampX(x: int): int {
+    if (x < 6 * 16) { return 6 * 16; }
+    if (x > 218 * 16) { return 218 * 16; }
+    return x;
+}
+
+safe func hattieTick(edits m: RhinoGame, reads p: Pad): void {
+    let right = p.held[P_RIGHT] != 0;
+    let left = p.held[P_LEFT] != 0;
+    let up = p.held[P_UP] != 0;
+    let down = p.held[P_DOWN] != 0;
+    var spd = 16;
+    if (m.charge > 0) { spd = 22; }
+    if (m.hst == H_WALK) {
+        var vx = 0;
+        if (right and not left) {
+            vx = spd;
+            m.hface = 1;
+        } else if (left and not right) {
+            vx = 0 - spd;
+            m.hface = 0 - 1;
+        }
+        let pxh = m.hx / 16;
+        if (up) {
+            let k = ladderAt(pxh, m.hled);
+            if (k >= 0) {
+                m.hst = H_CLIMB;
+                m.hlad = k;
+                m.hx = ladX(k) * 16;
+                return;
+            }
+        }
+        if (down and m.hled > 0) {
+            let k = ladderAt(pxh, m.hled - 1);
+            if (k >= 0) {
+                m.hst = H_CLIMB;
+                m.hlad = k;
+                m.hx = ladX(k) * 16;
+                m.hy = m.hy + 10;
+                return;
+            }
+        }
+        if (p.fire) {
+            takeOff(edits: m, 0 - 30, vx);
+            fxPush(edits: m.fx, BX_JUMP);
+            return;
+        }
+        m.hx = clampX(m.hx + vx);
+        if (vx != 0) { m.walkT = m.walkT + 1; }
+        if (not solidAt(m.hx / 16, m.hled)) { takeOff(edits: m, 0, vx); }
+    } else if (m.hst == H_CLIMB) {
+        let k = m.hlad;
+        let topY = ledgeY(ladB(k) + 1) * 16;
+        let botY = ledgeY(ladB(k)) * 16;
+        var moved = false;
+        if (up and not down) {
+            m.hy = m.hy - 10;
+            moved = true;
+        } else if (down and not up) {
+            m.hy = m.hy + 10;
+            moved = true;
+        }
+        if (moved) {
+            m.climbT = m.climbT + 1;
+            if (m.climbT % 22 == 1) { fxPush(edits: m.fx, BX_STEP); }
+        }
+        if (m.hy <= topY) {
+            m.hy = topY;
+            m.hst = H_WALK;
+            m.hled = ladB(k) + 1;
+        } else if (m.hy >= botY) {
+            m.hy = botY;
+            m.hst = H_WALK;
+            m.hled = ladB(k);
+        }
+    } else {
+        m.hx = clampX(m.hx + m.hjvx);
+        let oldy = m.hy;
+        m.hvy = m.hvy + 2;
+        if (m.hvy > 48) { m.hvy = 48; }
+        m.hy = m.hy + m.hvy;
+        if (m.hvy > 0) {
+            let l = landing(m.hx / 16, oldy + 1, m.hy);
+            if (l >= 0) {
+                m.hy = ledgeY(l) * 16;
+                m.hst = H_WALK;
+                m.hled = l;
+                if (ledgeY(l) - m.hfrom > 44) {
+                    lose(edits: m, 1);
+                    return;
+                }
+                dust(edits: m, m.hx / 16, ledgeY(l), 3, 8);
+            }
+        }
+        if (m.hy / 16 > GH + 8) {
+            lose(edits: m, 1);
+            return;
+        }
+        # over a log on the ledge she jumped from: 100
+        var i = 0;
+        while (i < NOBJ) {
+            if (m.oOn[i] != 0 and m.oKind[i] == 0 and m.oSt[i] == O_ROLL and m.oJmp[i] == 0 and
+                    m.oLed[i] == m.hjled and m.hst == H_AIR) {
+                if (iabs(m.ox[i] - m.hx) < 6 * 16 and m.hy < m.oy[i] - 8 * 16) {
+                    m.oJmp[i] = 1;
+                    m.score = m.score + 100;
+                    popup(edits: m, m.ox[i] / 16, m.oy[i] / 16 - 22, 100);
+                }
+            }
+            i = i + 1;
+        }
+    }
+    return;
+}
+
+## Logs, coconuts, the mango and the rhino against Hattie.
+safe func collide(edits m: RhinoGame): void {
+    let hxp = m.hx / 16;
+    let hyp = m.hy / 16;
+    var i = 0;
+    while (i < NOBJ and m.phase == PH_PLAY) {
+        if (m.oOn[i] != 0) {
+            let x = m.ox[i] / 16;
+            let y = m.oy[i] / 16;
+            var hit = false;
+            if (m.oKind[i] == 0) { hit = boxHit(hxp - 5, hyp - 11, 10, 11, x - 4, y - 8, 8, 8); }
+            else { hit = boxHit(hxp - 5, hyp - 11, 10, 11, x - 3, y - 6, 6, 6); }
+            if (hit) {
+                if (m.charge > 0) {
+                    smash(edits: m, i, 300);
+                } else if (m.blink == 0) {
+                    smash(edits: m, i, 0);
+                    m.hearts = m.hearts - 1;
+                    if (m.hearts <= 0) {
+                        lose(edits: m, 0);
+                    } else {
+                        m.blink = BLINK_T;
+                        fxPush(edits: m.fx, BX_HIT);
+                    }
+                }
+            }
+        }
+        i = i + 1;
+    }
+    if (m.phase != PH_PLAY) { return; }
+    if (m.mangoOn and boxHit(hxp - 5, hyp - 11, 10, 11, MANGO_X - 4, ledgeY(MANGO_L) - 10, 8, 9)) {
+        m.mangoOn = false;
+        m.charge = CHARGE_T;
+        m.score = m.score + 50;
+        popup(edits: m, MANGO_X, ledgeY(MANGO_L) - 22, 0 - 1);
+        fxPush(edits: m.fx, BX_PICKUP);
+    }
+    # into the rhino, up on the top ledge: he loses his footing
+    let rxp = m.rx / 16;
+    if (hyp <= ledgeY(TOP) + 1) {
+        if (boxHit(hxp - 5, hyp - 11, 10, 11, rxp - 14, ledgeY(TOP) - 18, 28, 18)) {
+            m.phase = PH_WIN;
+            m.pt = 0;
+            m.score = m.score + 1000;
+            m.charge = 0;
+            m.blink = 0;
+            if (rxp >= hxp) { m.rvx = 10; } else { m.rvx = 0 - 10; }
+            m.rdir = 0 - m.rdir;
+            fxPush(edits: m.fx, BX_GOAL);
+            popup(edits: m, rxp, ledgeY(TOP) - 30, 1000);
+        }
+    }
     return;
 }
 
 pub safe func rhinoTick(edits m: RhinoGame, reads p: Pad): int {
     m.t = m.t + 1;
-    if (p.fire) {
-        m.score = 500;
-        fxPush(edits: m.fx, BX_GOAL);
-        return BONUS_WON;
+    m.pt = m.pt + 1;
+    effectsTick(edits: m);
+    if (m.phase == PH_READY) {
+        rhinoAi(edits: m);
+        if (m.pt >= READY_T) {
+            m.phase = PH_PLAY;
+            m.pt = 0;
+        }
+        return BONUS_RUN;
     }
-    if (p.held[P_DOWN] != 0) { return BONUS_LOST; }
+    if (m.phase == PH_PLAY) {
+        rhinoAi(edits: m);
+        objectsTick(edits: m);
+        hattieTick(edits: m, p);
+        if (m.phase == PH_PLAY) { collide(edits: m); }
+        if (m.blink > 0) { m.blink = m.blink - 1; }
+        if (m.charge > 0) {
+            m.charge = m.charge - 1;
+            if (m.hst == H_WALK and m.t % 3 == 0) {
+                spark(edits: m, m.hx - m.hface * 7 * 16, m.hy - 16 * (2 + rnd(edits: m, 8)), 0 - m.hface * 10, 0, 10, 0,
+                    rgb(255, 225, 60));
+            }
+        }
+        return BONUS_RUN;
+    }
+    if (m.phase == PH_WIN) {
+        objectsTick(edits: m);
+        if (m.pt == 18) {
+            m.rvy = 0 - 40;
+            m.ry = ledgeY(TOP) * 16;
+        }
+        if (m.pt < 18) {
+            # teetering, legs windmilling
+            if (m.pt % 4 == 0) { dust(edits: m, m.rx / 16, ledgeY(TOP), 2, 10); }
+        } else if (m.rLanded == 0) {
+            m.rx = m.rx + m.rvx;
+            m.rvy = m.rvy + 4;
+            m.ry = m.ry + m.rvy;
+            if (m.ry >= ledgeY(0) * 16) {
+                m.ry = ledgeY(0) * 16;
+                m.rLanded = m.pt;
+                fxPush(edits: m.fx, BX_BOOM);
+                dust(edits: m, m.rx / 16, ledgeY(0) - 4, 26, 40);
+                dust(edits: m, m.rx / 16, ledgeY(0) - 12, 10, 24);
+            }
+        }
+        if ((m.rLanded > 0 and m.pt >= m.rLanded + 36) or m.pt >= 160) { return BONUS_WON; }
+        return BONUS_RUN;
+    }
+    # lost
+    if (m.pt >= 66) { return BONUS_LOST; }
     return BONUS_RUN;
 }
 
+# --- drawing ---------------------------------------------------------------------------------------------------------
+
+## A bar of rock from x0 to x1 (exclusive) at surface y: a sunny lip, the shelf, its shadowed underside, tufts of grass.
+safe func shelf(edits s: Screen, x0: int, x1: int, y: int): void {
+    let w = x1 - x0;
+    fill(edits: s, x0, y, w, 2, rgb(238, 186, 120));
+    fill(edits: s, x0, y + 2, w, 4, rgb(196, 124, 70));
+    fill(edits: s, x0 + 1, y + 6, w - 2, 2, rgb(128, 72, 42));
+    fill(edits: s, x0 + 3, y + 8, w - 6, 1, rgb(92, 52, 34));
+    var x = x0 + 2;
+    while (x < x1 - 4) {
+        fill(edits: s, x + 3, y + 3, 2, 1, rgb(170, 100, 58));
+        x = x + 11;
+    }
+    x = x0 + 5;
+    while (x < x1 - 3) {
+        put(edits: s, x, y - 1, rgb(110, 170, 60));
+        put(edits: s, x + 1, y - 2, rgb(140, 200, 70));
+        put(edits: s, x + 2, y - 1, rgb(110, 170, 60));
+        x = x + 17;
+    }
+    fill(edits: s, x0, y, 1, 7, rgb(150, 88, 50));
+    fill(edits: s, x1 - 1, y, 1, 7, rgb(150, 88, 50));
+    return;
+}
+
+safe func drawLadder(edits s: Screen, k: int): void {
+    let x = ladX(k);
+    let yb = ledgeY(ladB(k));
+    let yt = ledgeY(ladB(k) + 1);
+    let broken = ladBroken(k);
+    if (ladVine(k)) {
+        # a vine hanging from the lip above; a snapped one stops halfway down
+        var ye = yb;
+        if (broken) { ye = yt + 15; }
+        var y = yt;
+        while (y < ye) {
+            var w = (y / 3) % 4;
+            if (w == 3) { w = 1; }
+            let vx = x - 1 + w;
+            fill(edits: s, vx, y, 2, 1, rgb(50, 125, 45));
+            if (y % 7 == 0) {
+                fill(edits: s, vx + 2, y - 1, 3, 2, rgb(95, 185, 70));
+                put(edits: s, vx + 5, y - 2, rgb(95, 185, 70));
+            }
+            if (y % 7 == 4) {
+                fill(edits: s, vx - 3, y - 1, 3, 2, rgb(95, 185, 70));
+                put(edits: s, vx - 4, y - 2, rgb(95, 185, 70));
+            }
+            y = y + 1;
+        }
+        if (broken) {
+            fill(edits: s, x - 1, ye, 2, 2, rgb(140, 110, 60));
+        } else {
+            # a second strand to grab
+            y = yt + 2;
+            while (y < yb) {
+                var w2 = ((y + 6) / 3) % 4;
+                if (w2 == 3) { w2 = 1; }
+                put(edits: s, x - 3 + w2, y, rgb(70, 150, 55));
+                y = y + 1;
+            }
+        }
+        return;
+    }
+    let rail = rgb(214, 178, 110);
+    let rung = rgb(150, 96, 48);
+    if (broken) {
+        # a rope ladder snapped: the lower half lies slack, one rope end dangles from the lip
+        fill(edits: s, x - 5, yb - 14, 1, 14, rail);
+        fill(edits: s, x + 5, yb - 10, 1, 10, rail);
+        var y = yb - 4;
+        while (y > yb - 12) {
+            fill(edits: s, x - 5, y, 11, 1, rung);
+            y = y - 6;
+        }
+        fill(edits: s, x - 5, yt, 1, 9, rail);
+        put(edits: s, x - 6, yt + 9, rail);
+        fill(edits: s, x + 5, yt, 1, 5, rail);
+        return;
+    }
+    fill(edits: s, x - 5, yt - 1, 1, yb - yt + 1, rail);
+    fill(edits: s, x + 5, yt - 1, 1, yb - yt + 1, rail);
+    fill(edits: s, x - 6, yt - 2, 3, 2, rgb(120, 80, 40));
+    fill(edits: s, x + 4, yt - 2, 3, 2, rgb(120, 80, 40));
+    var y = yb - 3;
+    while (y > yt) {
+        fill(edits: s, x - 4, y, 9, 1, rung);
+        y = y - 5;
+    }
+    return;
+}
+
+## The cliff, the sky, the baobab, the ledges and ladders: drawn once, then copied each frame.
+safe func drawBackdrop(edits s: Screen): void {
+    # the sky, warm at the horizon
+    var y = 0;
+    while (y < 64) {
+        let k = y;
+        fill(edits: s, 0, y, GW, 2, rgb(105 + k * 2, 165 + k / 2, 230 - k));
+        y = y + 2;
+    }
+    disc(edits: s, 36, 34, 9, rgb(255, 236, 160));
+    disc(edits: s, 36, 34, 7, rgb(255, 248, 205));
+    # a far plateau
+    var x = 0;
+    while (x < GW) {
+        var h = 6 + ((x * 7) / 13) % 3;
+        if (x > 60 and x < 120) { h = h + 3; }
+        fill(edits: s, x, 58 - h, 1, h, rgb(190, 140, 150));
+        x = x + 1;
+    }
+    # the cliff face: strata bands, cracks, pebbles
+    y = 56;
+    var band = 0;
+    while (y < GH) {
+        var c = rgb(160, 96, 60);
+        if (band % 3 == 1) { c = rgb(150, 88, 56); }
+        if (band % 3 == 2) { c = rgb(168, 104, 64); }
+        if (band % 5 == 3) { c = rgb(140, 80, 52); }
+        fill(edits: s, 0, y, GW, 9, c);
+        fill(edits: s, 0, y + 8, GW, 1, dim(c, 85));
+        y = y + 9;
+        band = band + 1;
+    }
+    # a jagged top edge
+    x = 0;
+    while (x < GW) {
+        let j = ((x * 5) / 7) % 4;
+        fill(edits: s, x, 56, 1, j, rgb(190, 140, 150));
+        put(edits: s, x, 56 + j, rgb(200, 128, 80));
+        x = x + 1;
+    }
+    var i = 0;
+    while (i < 30) {
+        let cx = (i * 53 + 17) % 218;
+        let cy = 68 + (i * 37) % 168;
+        fill(edits: s, cx, cy, 1, 4 + i % 5, rgb(110, 62, 40));
+        put(edits: s, cx + 1, cy + 4 + i % 5, rgb(110, 62, 40));
+        fill(edits: s, (cx + 29) % 220, (cy + 13) % 180 + 66, 2, 1, rgb(196, 130, 86));
+        i = i + 1;
+    }
+    # the baobab on the summit: a fat trunk, stubby branches, flat-topped crowns
+    let bark = rgb(150, 122, 100);
+    let barkD = rgb(112, 88, 72);
+    fill(edits: s, 192, 34, 20, 26, bark);
+    fill(edits: s, 189, 50, 26, 10, bark);
+    fill(edits: s, 195, 36, 1, 22, barkD);
+    fill(edits: s, 201, 38, 1, 20, barkD);
+    fill(edits: s, 207, 35, 1, 22, barkD);
+    fill(edits: s, 186, 28, 8, 3, bark);
+    fill(edits: s, 182, 24, 5, 5, bark);
+    fill(edits: s, 196, 24, 4, 11, bark);
+    fill(edits: s, 205, 26, 4, 9, bark);
+    fill(edits: s, 210, 29, 9, 3, bark);
+    fill(edits: s, 217, 25, 4, 5, bark);
+    let leaf = rgb(70, 140, 55);
+    let leafL = rgb(115, 180, 75);
+    fill(edits: s, 172, 18, 20, 7, leaf);
+    fill(edits: s, 190, 15, 14, 9, leaf);
+    fill(edits: s, 202, 17, 12, 8, leaf);
+    fill(edits: s, 210, 20, 14, 6, leaf);
+    fill(edits: s, 174, 18, 16, 2, leafL);
+    fill(edits: s, 192, 15, 10, 2, leafL);
+    fill(edits: s, 204, 17, 8, 2, leafL);
+    fill(edits: s, 212, 20, 10, 2, leafL);
+    # the ground
+    fill(edits: s, 0, ledgeY(0), GW, GH - ledgeY(0), rgb(150, 110, 60));
+    fill(edits: s, 0, ledgeY(0), GW, 2, rgb(120, 175, 60));
+    fill(edits: s, 0, ledgeY(0) + 2, GW, 1, rgb(95, 140, 50));
+    x = 3;
+    while (x < GW) {
+        put(edits: s, x, ledgeY(0) - 1, rgb(120, 175, 60));
+        put(edits: s, x + 2, ledgeY(0) + 6 + (x % 4), rgb(120, 85, 45));
+        x = x + 9;
+    }
+    # the ledges: runs of rock found by scanning
+    var l = 1;
+    while (l <= TOP) {
+        let ly = ledgeY(l);
+        x = 0;
+        while (x < GW) {
+            if (solidAt(x, l)) {
+                var e = x;
+                while (e < GW and solidAt(e, l)) { e = e + 1; }
+                # a shadow on the face under the shelf
+                fill(edits: s, x + 2, ly + 9, e - x - 4, 2, rgb(120, 70, 45));
+                shelf(edits: s, x, e, ly);
+                x = e;
+            } else {
+                x = x + 1;
+            }
+        }
+        l = l + 1;
+    }
+    var k = 0;
+    while (k < NLAD) {
+        drawLadder(edits: s, k);
+        k = k + 1;
+    }
+    return;
+}
+
+## A rolling log (seen end-on) or a coconut, feet at (x, y).
+safe func drawObj(reads m: RhinoGame, edits s: Screen, i: int): void {
+    let x = m.ox[i] / 16;
+    let y = m.oy[i] / 16;
+    if (m.oKind[i] == 1) {
+        disc(edits: s, x, y - 3, 3, rgb(105, 66, 34));
+        put(edits: s, x - 1, y - 4, rgb(40, 24, 14));
+        put(edits: s, x + 1, y - 4, rgb(40, 24, 14));
+        put(edits: s, x, y - 2, rgb(40, 24, 14));
+        put(edits: s, x + 2, y - 5, rgb(170, 120, 70));
+        put(edits: s, x - 3, y - 5, rgb(150, 100, 60));
+        return;
+    }
+    disc(edits: s, x, y - 4, 4, rgb(120, 72, 36));
+    disc(edits: s, x, y - 4, 3, rgb(196, 140, 84));
+    disc(edits: s, x, y - 4, 1, rgb(150, 98, 52));
+    var ph = iabs(m.ox[i] / 48 + m.oy[i] / 48) % 4;
+    if (m.ovx[i] < 0) { ph = 3 - ph; }
+    var dx = 2;
+    var dy = 0;
+    if (ph == 1) {
+        dx = 0;
+        dy = 2;
+    }
+    if (ph == 2) {
+        dx = 0 - 2;
+        dy = 0;
+    }
+    if (ph == 3) {
+        dx = 0;
+        dy = 0 - 2;
+    }
+    put(edits: s, x + dx, y - 4 + dy, rgb(92, 54, 28));
+    put(edits: s, x - dx, y - 4 - dy, rgb(92, 54, 28));
+    return;
+}
+
+safe func drawRhino(reads m: RhinoGame, edits s: Screen): void {
+    let flip = m.rdir < 0;
+    let x = m.rx / 16 - 16;
+    if (m.phase == PH_WIN and m.pt >= 18) {
+        # tumbling off the cliff, upside down and spinning, legs windmilling
+        let y = m.ry / 16 - 20;
+        let spin = (m.pt / 5) % 2 == 0;
+        if (m.rLanded > 0) {
+            drawSpUp(m, edits: s, S_RHINO, 16, x, y + 4, flip);
+            drawSpUp(m, edits: s, S_RLEG_UP, 4, x, y, flip);
+            return;
+        }
+        drawSpUp(m, edits: s, S_RHINO, 16, x, y + 4, spin);
+        if ((m.pt / 3) % 2 == 0) { drawSpUp(m, edits: s, S_RLEG_UP, 4, x, y, spin); }
+        else { drawSpUp(m, edits: s, S_RLEG_B, 4, x, y, spin); }
+        return;
+    }
+    var y = ledgeY(TOP) - 20;
+    var bob = 0;
+    if (m.rst == 0 and (m.rwalk / 8) % 2 == 1) { bob = 1; }
+    if (m.phase == PH_WIN) {
+        # teetering: rocking, all four legs going round
+        var wob = (m.pt / 2) % 3 - 1;
+        drawSp(m, edits: s, S_RHINO, 16, x + wob, y - 1, flip);
+        if ((m.pt / 3) % 2 == 0) { drawSp(m, edits: s, S_RLEG_UP, 4, x + wob, y + 15, flip); }
+        else { drawSp(m, edits: s, S_RLEG_B, 4, x + wob, y + 16, flip); }
+        return;
+    }
+    var legs = S_RLEG_A;
+    if (m.rst == 0 and (m.rwalk / 8) % 2 == 1) { legs = S_RLEG_B; }
+    if (m.rst == 1 and m.rt >= 16 and m.rt < 28) { legs = S_RLEG_B; }
+    drawSp(m, edits: s, S_RHINO, 16, x, y + bob, flip);
+    drawSp(m, edits: s, legs, 4, x, y + 16, flip);
+    if (m.rst == 1 and m.rt < 22) {
+        # a red, angry eye and a snort of steam while he winds up
+        var ex = x + 22;
+        if (flip) { ex = x + 9; }
+        put(edits: s, ex, y + 7 + bob, rgb(230, 50, 40));
+        var nx = x + 31;
+        if (flip) { nx = x - 2; }
+        if ((m.rt / 4) % 2 == 0) {
+            put(edits: s, nx, y + 9, rgb(240, 240, 240));
+            put(edits: s, nx + m.rdir, y + 8, rgb(220, 220, 220));
+        }
+    }
+    return;
+}
+
+safe func drawHattie(reads m: RhinoGame, edits s: Screen): void {
+    let x = m.hx / 16 - 8;
+    let y = m.hy / 16 - 12;
+    let flip = m.hface < 0;
+    if (m.phase == PH_WIN) {
+        var id = S_DANCE_A;
+        var hop = 0;
+        if ((m.pt / 10) % 2 == 1) {
+            id = S_DANCE_B;
+            hop = 2;
+        }
+        drawSp(m, edits: s, id, 12, x, y - hop, false);
+        return;
+    }
+    if (m.phase == PH_LOSE) {
+        if (m.endKind == 1) {
+            # splat: squashed flat
+            let b = m.spS[S_WALK_A];
+            var r = 0;
+            while (r < 6) {
+                spRow(edits: s, m.rows[b + r * 2], x - 1, y + 6 + r, 1, flip);
+                r = r + 1;
+            }
+        } else {
+            drawSp(m, edits: s, S_WALK_A, 12, x, y, flip);
+            # x-ed eye
+            var ex = x + 11;
+            if (flip) { ex = x + 3; }
+            fill(edits: s, ex, y + 3, 2, 2, rgb(255, 150, 190));
+            put(edits: s, ex, y + 3, rgb(25, 12, 25));
+            put(edits: s, ex + 1, y + 4, rgb(25, 12, 25));
+        }
+        # stars circling her head
+        var k = 0;
+        while (k < 3) {
+            let a = (m.pt / 4 + k * 3) % 8;
+            var sx = 0;
+            var sy = 0;
+            if (a == 0) { sx = 6; }
+            if (a == 1) { sx = 4; sy = 2; }
+            if (a == 2) { sy = 3; }
+            if (a == 3) { sx = 0 - 4; sy = 2; }
+            if (a == 4) { sx = 0 - 6; }
+            if (a == 5) { sx = 0 - 4; sy = 0 - 2; }
+            if (a == 6) { sy = 0 - 3; }
+            if (a == 7) { sx = 4; sy = 0 - 2; }
+            var hy = y - 3;
+            if (m.endKind == 1) { hy = y + 3; }
+            let cx = x + 8 + sx;
+            let cy = hy + sy;
+            put(edits: s, cx, cy, rgb(255, 225, 60));
+            put(edits: s, cx - 1, cy, rgb(255, 225, 60));
+            put(edits: s, cx + 1, cy, rgb(255, 225, 60));
+            put(edits: s, cx, cy - 1, rgb(255, 225, 60));
+            put(edits: s, cx, cy + 1, rgb(255, 225, 60));
+            k = k + 1;
+        }
+        return;
+    }
+    if (m.blink > 0 and (m.blink / 4) % 2 == 1) { return; }
+    if (m.phase == PH_READY and (m.pt / 8) % 2 == 1) { return; }
+    var id = S_WALK_A;
+    var n = 12;
+    if (m.hst == H_CLIMB) {
+        id = S_CLIMB_A;
+        if ((m.climbT / 8) % 2 == 1) { id = S_CLIMB_B; }
+    } else if (m.hst == H_AIR) {
+        id = S_JUMP;
+    } else if ((m.walkT / 6) % 2 == 1) {
+        id = S_WALK_B;
+    }
+    if (m.charge > 0 and (m.charge > 90 or (m.charge / 6) % 2 == 0) and (m.t / 3) % 2 == 0) {
+        drawSpC(m, edits: s, id, n, x, y, flip, rgb(255, 240, 120));
+        return;
+    }
+    drawSp(m, edits: s, id, n, x, y, flip);
+    return;
+}
+
 pub safe func rhinoDraw(edits m: RhinoGame, edits s: Screen): void {
-    clear(edits: s, rgb(20, 10, 40));
-    textC(edits: s, bonusName(B_RHINO), 100, rgb(255, 225, 60), 1);
-    textC(edits: s, "STUB: SPACE WINS  DOWN LOSES", 120, rgb(200, 200, 220), 1);
+    if (not m.bgReady) {
+        drawBackdrop(edits: s);
+        var j = 0;
+        while (j < GPIX) {
+            m.bg[j] = s.fb[j];
+            j = j + 1;
+        }
+        m.bgReady = true;
+    }
+    var i = 0;
+    while (i < GPIX) {
+        s.fb[i] = m.bg[i];
+        i = i + 1;
+    }
+    if (m.rows.length() == 0) { return; }
+    # the mango, bobbing, with a glint
+    if (m.mangoOn) {
+        let bob = (m.t / 12) % 2;
+        drawSp(m, edits: s, S_MANGO, 8, MANGO_X - 4, ledgeY(MANGO_L) - 10 - bob, false);
+        if ((m.t / 20) % 4 == 0) { put(edits: s, MANGO_X + 3, ledgeY(MANGO_L) - 12 - bob, rgb(255, 255, 255)); }
+    }
+    i = 0;
+    while (i < NOBJ) {
+        if (m.oOn[i] != 0) { drawObj(m, edits: s, i); }
+        i = i + 1;
+    }
+    drawRhino(m, edits: s);
+    drawHattie(m, edits: s);
+    i = 0;
+    while (i < NPART) {
+        if (m.pLife[i] > 0) {
+            let x = m.px[i] / 16;
+            let y = m.py[i] / 16;
+            if (m.pg[i] == 0 and m.pLife[i] > 10) { fill(edits: s, x, y, 2, 2, m.pc[i]); }
+            else { put(edits: s, x, y, m.pc[i]); }
+        }
+        i = i + 1;
+    }
+    i = 0;
+    while (i < NPOP) {
+        if (m.popT[i] > 0) {
+            var str = m.popV[i].to_string();
+            if (m.popV[i] < 0) { str = "CHARGE!"; }
+            let w = str.length() * 6 - 1;
+            var x = m.popX[i] - w / 2;
+            if (x < 2) { x = 2; }
+            if (x + w > GW - 2) { x = GW - 2 - w; }
+            let y = m.popY[i] - (50 - m.popT[i]) / 3;
+            text(edits: s, str, x + 1, y + 1, rgb(60, 30, 20), 1);
+            text(edits: s, str, x, y, rgb(255, 240, 120), 1);
+        }
+        i = i + 1;
+    }
+    # under the bar: Hattie's hearts, the charge left, the level
+    var hk = 0;
+    while (hk < 2) {
+        if (hk < m.hearts) { drawSp(m, edits: s, S_HEART, 6, 4 + hk * 10, 15, false); }
+        else { drawSpC(m, edits: s, S_HEART, 6, 4 + hk * 10, 15, false, rgb(70, 80, 120)); }
+        hk = hk + 1;
+    }
+    if (m.charge > 0) {
+        text(edits: s, "CHARGE", 30, 15, rgb(255, 240, 120), 1);
+        fill(edits: s, 68, 16, 62, 5, rgb(40, 30, 60));
+        fill(edits: s, 69, 17, (m.charge * 60) / CHARGE_T, 3, rgb(255, 170, 40));
+    }
+    text(edits: s, "LEVEL " + m.level.to_string(), 130, 15, rgb(255, 255, 255), 1);
+    if (m.phase == PH_READY) {
+        fill(edits: s, 52, 112, GW - 104, 22, rgb(60, 30, 20));
+        fill(edits: s, 54, 114, GW - 108, 18, rgb(250, 220, 150));
+        textC(edits: s, "READY!", 116, rgb(200, 60, 40), 2);
+        fill(edits: s, 18, 146, GW - 36, 24, rgb(60, 30, 20));
+        textC(edits: s, "UP DOWN CLIMB - SPACE JUMPS", 149, rgb(255, 255, 255), 1);
+        textC(edits: s, "GRAB THE MANGO TO CHARGE!", 160, rgb(255, 200, 80), 1);
+    }
     return;
 }
 
