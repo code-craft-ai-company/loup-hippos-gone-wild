@@ -88,7 +88,7 @@ Give `LOUP_ROOT` as a Windows-style path (`C:/...`): a `/c/...` path in `LOUPPAT
   `source/bootstrap` gives `target/release/loup-bootstrap`). From the checkout's root:
 
   ```bash
-  ulimit -s unlimited   # the self-hosted compiler recurses deeply: it crashes with the default 8 MB stack
+  ulimit -s unlimited   # deep recursion: Stage0 has segfaulted building it with the default 8 MB stack
   BS=$PWD/target/release/loup-bootstrap
   $BS run --allow-all packaging/build-toolchain.lpscr -- --bootstrap $BS --prefix ~/loup-toolchain --units loup-llvm
   ```
@@ -98,7 +98,6 @@ Give `LOUP_ROOT` as a Windows-style path (`C:/...`): a `/c/...` path in `LOUPPAT
 - A Wayland compositor (any desktop session, or WSLg on Windows).
 
 ```bash
-ulimit -s unlimited
 LOUP_ROOT=~/repos/loup LOUP_TOOLCHAIN=~/loup-toolchain/bin ./build.sh
 ./target/hippos-gone-wild
 ```
