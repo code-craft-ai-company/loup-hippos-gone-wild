@@ -1,0 +1,77 @@
+@mode(host.native)
+
+# Hippos Gone Wild on Linux: the Wayland backend's window (paced by the compositor's frame callbacks, keyboard through
+# wl_keyboard) driving the game (hippos/game.loup) as its frame client, with PipeWire sound when a PipeWire daemon is
+# there (silent otherwise). Esc ends the run. Built for host.native with the "ui", "ui.desktop" grant, linked with
+# libpipewire-0.3.
+
+from loup.ui.error import (UiError);
+from loup.ui.core.frame import (DamageSet);
+from loup.ui.core.ui import (Ui);
+from loup.ui.backend.contract import (FrameInputs);
+from loup.ui.backend.common.frameclient import (FrameClient);
+from loup.ui.backend.wayland.client import (WlClient);
+from loup.ui.backend.wayland.backend import (WlConfig, WlRun, wlAcquire, wlOpen, wlRunClient, wlBackend, wlUseAudio);
+from loup.ui.backend.pipewire.sink import (pwAcquire, pwAudioPlug);
+from hippos.arcade import (GW, GH);
+from hippos.game import (hippoStart, hippoWindow, hippoFrame, hippoQuitWanted, hippoStop, hippoHigh);
+
+## The frame client: Esc ends the run (the client's error stops wlRunClient; main tells it from a failure).
+safe func clientFrame(reads fi: FrameInputs, now: int): Result[DamageSet, UiError] {
+    if (hippoQuitWanted()) { return Err(UiError.Stale); }
+    return hippoFrame(fi, now, wlBackend(), -1, -1);
+}
+
+safe func main() {
+    unique let c = WlClient();
+    var seed = 1;
+    match wlAcquire() {
+        Ok(s) => {
+            let nw = s.now;
+            seed = nw();
+            match wlOpen(s, edits: c, WlConfig(width = GW * 3, height = GH * 3, title = "Hippos Gone Wild - a Loup game",
+                    appId = "hippos-gone-wild")) {
+                Ok(v) => {}
+                Err(e) => {
+                    println("could not open the window (is a Wayland compositor running?)");
+                    exit(1);
+                }
+            }
+        }
+        Err(e) => {
+            println("no Wayland host (needs the ui, ui.desktop grant and WAYLAND_DISPLAY)");
+            exit(1);
+        }
+    }
+    # sound through PipeWire when its daemon is there
+    var sound = false;
+    match pwAcquire() {
+        Ok(p) => {
+            match pwAudioPlug(p) {
+                Ok(plug) => {
+                    match wlUseAudio(edits: c, plug) {
+                        Ok(v) => { sound = true; }
+                        Err(e) => {}
+                    }
+                }
+                Err(e) => {}
+            }
+        }
+        Err(e) => {}
+    }
+    if (not sound) { println("no PipeWire: playing without sound"); }
+    hippoWindow(c.width, c.height, c.scale);
+    hippoStart(seed, wlBackend());
+    unique let ui = Ui();
+    unique let pending = FrameInputs();
+    unique let run = WlRun();
+    match wlRunClient(edits: c, edits: ui, edits: pending, edits: run, 2000000000, true,
+            FrameClient(frame = clientFrame, withUi = false)) {
+        Ok(v) => {}
+        Err(e) => {
+            if (not hippoQuitWanted()) { println("the frame loop failed"); }
+        }
+    }
+    hippoStop();
+    println("Hippos Gone Wild closed. High score " + hippoHigh().to_string());
+}

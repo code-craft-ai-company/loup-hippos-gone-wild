@@ -1,14 +1,13 @@
 @mode(host.native)
 
 # arcade — the game's screen and sound: a 224 × 256 software framebuffer
-# with a 5 × 7 font, scaled by a whole factor (centred, black borders) into the Win32 backend's window canvas, and the
+# with a 5 × 7 font, scaled by a whole factor (centred, black borders) into a desktop backend's window canvas, and the
 # small synthesiser that makes the game's sound effects as loup.game.audio sounds played through the mixer.
 
 from loup.ui.fixed import (DeviceRect);
 from loup.ui.core.frame import (DamageSet, damageNone, damageAdd, damageFinish);
 from loup.ui.paint.tile import (Tile);
-from loup.ui.backend.win32.sys import (Sys);
-from loup.ui.backend.win32.backend import (winCanvas);
+from loup.ui.backend.contract import (Backend);
 from loup.game.audio.mixer import (Mixer, mixerQueue);
 from loup.game.audio.sound import (soundAlloc, soundPut, handleIndex);
 from loup.game.audio.cue import (Cue, OP_PLAY);
@@ -199,9 +198,9 @@ pub func pad(n: int, w: int): string {
 # --- to the window ----------------------------------------------------------------------------------------------------
 
 ## The framebuffer into the window's canvas: the largest whole scale that fits, centred, the rest black.
-pub safe func blit(sys: Sys, reads s: Screen): void {
-    let cw = winCanvas(0);
-    let ch = winCanvas(1);
+## Stores the framebuffer into the window's canvas of cw x ch device px through the backend's surface, scaled up by
+## the largest whole factor that fits, centred, with black borders.
+pub safe func blit(b: Backend, cw: int, ch: int, reads s: Screen): void {
     if (cw <= 0 or ch <= 0) { return; }
     var sc = cw / GW;
     let sv = ch / GH;
@@ -213,7 +212,8 @@ pub safe func blit(sys: Sys, reads s: Screen): void {
     if (ox < 0) { ox = 0; }
     var oy = (ch - GH * sc) / 2;
     if (oy < 0) { oy = 0; }
-    let st = sys.canvasStore;
+    let st = b.surface.storeSpan;
+    let ctx = b.ctx;
     unique let t = Tile();
     let black = rgb(0, 0, 0);
     var x = 0;
@@ -223,12 +223,12 @@ pub safe func blit(sys: Sys, reads s: Screen): void {
     }
     var y = 0;
     while (y < oy and y < ch) {
-        st(y, 0, t, 0, w);
+        st(ctx, y, 0, t, 0, w);
         y = y + 1;
     }
     y = oy + GH * sc;
     while (y < ch) {
-        st(y, 0, t, 0, w);
+        st(ctx, y, 0, t, 0, w);
         y = y + 1;
     }
     var gy = 0;
@@ -249,7 +249,7 @@ pub safe func blit(sys: Sys, reads s: Screen): void {
         var k2 = 0;
         while (k2 < sc) {
             let row = oy + gy * sc + k2;
-            if (row < ch) { st(row, 0, t, 0, w); }
+            if (row < ch) { st(ctx, row, 0, t, 0, w); }
             k2 = k2 + 1;
         }
         gy = gy + 1;
@@ -258,9 +258,9 @@ pub safe func blit(sys: Sys, reads s: Screen): void {
 }
 
 ## The whole canvas as the frame's damage.
-pub func fullDamage(): DamageSet {
+pub func fullDamage(cw: int, ch: int): DamageSet {
     var d = damageNone();
-    let r = DeviceRect.of(0, 0, winCanvas(0), winCanvas(1));
+    let r = DeviceRect.of(0, 0, cw, ch);
     damageAdd(edits: d, r, r);
     damageFinish(edits: d);
     return d;

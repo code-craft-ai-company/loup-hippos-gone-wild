@@ -1,7 +1,7 @@
 # Hippos Gone Wild
 
 An original maze-chase game written in [Loup](https://github.com/code-craft-ai-company/loup), running on Loup's
-Win32 game backend.
+desktop game backends: Win32 on Windows, Wayland on Linux and AppKit on macOS.
 
 <p align="center">
   <img src="docs/screenshots/title.png" width="260" alt="The title screen: Hattie and the four game wardens">
@@ -59,13 +59,17 @@ Press 1 to 5 on the title screen to practise one.
 | Enter | Start |
 | Esc | Quit |
 
-## Building (Windows)
+## Building
 
-You need:
+You need a Loup checkout carrying the `loup.ui` desktop backends and the `loup.game` packages (the `game-engine`
+branch, with [loup#2509](https://github.com/code-craft-ai-company/loup/pull/2509) for the close fix), and that
+checkout's self-hosted toolchain. `build.sh` picks the platform from `uname` (or give `win32`, `wayland` or `macos`),
+looks for the tools in `LOUP_TOOLCHAIN`, then `LOUP_ROOT/target/toolchain[/bin]`, then `PATH`, and writes
+`target/hippos-gone-wild` (`.exe` on Windows).
 
-- A Loup checkout carrying the `loup.ui` Win32 backend and the `loup.game` packages (the `game-engine` branch, with
-  [loup#2509](https://github.com/code-craft-ai-company/loup/pull/2509) for the close fix).
-- That checkout's self-hosted toolchain in `target/toolchain` (`packaging/windows/build-toolchain.ps1`).
+### Windows
+
+- The toolchain in `target/toolchain` (`packaging/windows/build-toolchain.ps1`).
 - [llvm-mingw](https://github.com/mstorsjo/llvm-mingw), either on `PATH` or installed under
   `%LOCALAPPDATA%\Programs`.
 
@@ -77,11 +81,53 @@ LOUP_ROOT=C:/Users/me/repos/loup ./build.sh
 ```
 
 Give `LOUP_ROOT` as a Windows-style path (`C:/...`): a `/c/...` path in `LOUPPATH` is not found.
-Set `LOUP_TOOLCHAIN` if the toolchain is somewhere else.
+
+### Linux (Wayland)
+
+- `loup-llvm`, built from the checkout with its Stage0 (`cargo build --release -p loup_cli` in
+  `source/bootstrap` gives `target/release/loup-bootstrap`). From the checkout's root:
+
+  ```bash
+  ulimit -s unlimited   # the self-hosted compiler recurses deeply: it crashes with the default 8 MB stack
+  BS=$PWD/target/release/loup-bootstrap
+  $BS run --allow-all packaging/build-toolchain.lpscr -- --bootstrap $BS --prefix ~/loup-toolchain --units loup-llvm
+  ```
+
+  This takes about an hour and several GB of memory.
+- `clang`. PipeWire is optional: the game loads `libpipewire-0.3` when it starts and plays silently without it.
+- A Wayland compositor (any desktop session, or WSLg on Windows).
+
+```bash
+ulimit -s unlimited
+LOUP_ROOT=~/repos/loup LOUP_TOOLCHAIN=~/loup-toolchain/bin ./build.sh
+./target/hippos-gone-wild
+```
+
+On WSL, if `$XDG_RUNTIME_DIR/wayland-0` is missing, run it with `XDG_RUNTIME_DIR=/mnt/wslg/runtime-dir`.
+
+<p align="center">
+  <img src="docs/screenshots/linux.png" width="300" alt="Hippos Gone Wild in a Wayland window under WSLg">
+</p>
+
+### macOS
+
+- The toolchain (`loup-build`, `loup-llvm`, `loup-llbe`) built on the Mac, and the Xcode command line tools.
+
+```bash
+LOUP_ROOT=~/repos/loup ./build.sh
+./target/hippos-gone-wild
+```
+
+The macOS entry (`src/main_macos.lphc`) has not been built or run yet: it mirrors the Windows one on the AppKit
+backend.
 
 ## Layout
 
-- `src/main.lphc`: the game (maze, Hattie, wardens, scoring, stages, the dance).
+- `src/hippos/game.loup`: the game (maze, Hattie, wardens, scoring, stages, the dance), drawn through any
+  `loup.ui` backend.
+- `src/main_win32.lphc`, `src/main_wayland.lphc`, `src/main_macos.lphc`: one small entry per platform. Each opens
+  the window and sound and runs the game as the window loop's frame client.
+- `tools/pipewire-shim.c`: loads PipeWire at start-up on Linux, so the game links and runs without it.
 - `src/hippos/bonus.loup`: what the bonus games share: the keys, sound requests, result codes, palette and helpers.
 - `src/hippos/cycle.loup`, `blaster.loup`, `rhino.loup`, `grove.loup`, `dash.loup`: the five bonus games.
 - `src/hippos/arcade.loup`: the screen and sound. A 224 × 256 framebuffer with a 5 × 7 font, scaled into the window,

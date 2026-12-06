@@ -1,22 +1,20 @@
 @mode(host.native)
 
-# Hippos Gone Wild — an original maze-chase game on Loup's Win32 game backend. Hattie the hippo munches her way round
+# Hippos Gone Wild — the game itself, for any of Loup's desktop backends (the platform entries main_win32.lphc,
+# main_macos.lphc and main_wayland.lphc open the window and drive it through hippoStart / hippoFrame / hippoStop).
+# Hattie the hippo munches her way round
 # the watering-hole maze while four game wardens try to catch her. A golden mango gives her poop power: Space lifts
 # her tail and fires behind her, and a warden who is hit slips and is carried back to the pen. When she clears a stage
 # she dances. Keyboard: arrows (or W A S D) move, Space fires during poop power, P pauses, Enter starts, Esc quits.
 # Built for host.native with the "ui", "ui.desktop" grant.
 #
-# Pieces of the Loup game stack it runs on: loup.ui.backend.win32 (window, paced frame loop, keyboard, waveOut sink),
-# loup.game.audio (sound bank, mixer, sink), loup.game.core.rng (the deterministic random streams).
+# Pieces of the Loup game stack it runs on: a loup.ui backend (window, paced frame loop, keyboard, audio sink, through
+# the contract's Backend), loup.game.audio (sound bank, mixer, sink), loup.game.core.rng (deterministic random streams).
 
 from loup.ui.error import (UiError);
 from loup.ui.core.frame import (DamageSet);
-from loup.ui.backend.contract import (FrameInputs, InputEvent, inputCount, inputRecord, inputEvent, KEY_LEFT,
+from loup.ui.backend.contract import (Backend, FrameInputs, InputEvent, inputCount, inputRecord, inputEvent, KEY_LEFT,
     KEY_RIGHT, KEY_UP, KEY_DOWN, KEY_SPACE, KEY_ENTER, KEY_ESCAPE);
-from loup.ui.backend.win32.sys import (Sys);
-from loup.ui.backend.common.frameclient import (FrameClient);
-from loup.ui.backend.win32.backend import (WinConfig, WinLoop, winAcquire, winOpen, winClose, winRun, winRunResult,
-    winRequestClose, winBackend);
 from loup.game.core.world import (World);
 from loup.game.core.rng import (RngStream, rngStream, rngBelow);
 from loup.game.audio.mixer import (Mixer, mixerNew, mixerRenderTick);
@@ -213,9 +211,11 @@ unique class Game {
 
 var g_game: Option[Game] = None;
 var g_sink: Option[AudioSink] = None;
-var g_sys: Option[Sys] = None;
-## Esc asks the window to close (once), as the title bar's close does.
-var g_quitAsked: bool = false;
+## The window's size as the platform last reported it (WindowResized, logical px) and its scale (ScaleChanged): the
+## canvas of a platform that has no canvas query of its own (Wayland) is their product.
+var g_winW: int = 0;
+var g_winH: int = 0;
+var g_winScale: int = 1;
 
 safe func rnd(edits g: Game, n: int): int {
     if (n <= 1) { return 0; }
@@ -1827,7 +1827,8 @@ safe func onKey(edits g: Game, k: int, down: bool, rep: bool): void {
     return;
 }
 
-safe func gameFrame(edits g: Game, reads fi: FrameInputs, now: int): Result[DamageSet, UiError] {
+safe func gameFrame(edits g: Game, reads fi: FrameInputs, now: int, b: Backend, cw: int,
+        ch: int): Result[DamageSet, UiError] {
     var i = 0;
     while (i < inputCount(fi)) {
         let e = inputEvent(fi, inputRecord(fi, i));
@@ -1838,6 +1839,14 @@ safe func gameFrame(edits g: Game, reads fi: FrameInputs, now: int): Result[Dama
                 # the window lost the keyboard: its key-ups will never come, so let go of everything and pause
                 releaseKeys(edits: g);
                 if (g.state == ST_PLAY or g.state == ST_BONUS) { g.paused = true; }
+            }
+            InputEvent.WindowResized(sz) => {
+                g_winW = sz.width.round();
+                g_winH = sz.height.round();
+            }
+            InputEvent.ScaleChanged(f) => {
+                g_winScale = f.round();
+                if (g_winScale < 1) { g_winScale = 1; }
             }
             _ => {}
         }
@@ -1866,78 +1875,83 @@ safe func gameFrame(edits g: Game, reads fi: FrameInputs, now: int): Result[Dama
         Some(sk) => { sinkFrame(edits: sk, g.mix); }
         None => {}
     }
-    match g_sys {
-        Some(s) => { blit(s, g.scr); }
-        None => {}
+    var w = cw;
+    var h = ch;
+    if (w <= 0 or h <= 0) {
+        w = g_winW * g_winScale;
+        h = g_winH * g_winScale;
     }
-    if (g.quit and not g_quitAsked) {
-        g_quitAsked = true;
-        winRequestClose();
-    }
-    let d = fullDamage();
+    blit(b, w, h, g.scr);
+    let d = fullDamage(w, h);
     return Ok(d);
 }
 
-safe func clientFrame(reads fi: FrameInputs, now: int): Result[DamageSet, UiError] {
+# --- what a platform entry calls -------------------------------------------------------------------------------------
+
+## Makes the game (seeded by `seed`, the platform's clock is fine) and starts its sound on the backend's audio sink
+## (none: silent). Call it once the window is open.
+pub safe func hippoStart(seed: int, b: Backend): void {
+    unique let g = Game();
+    fontInit(edits: g.scr);
+    spritesInit(edits: g);
+    var sd = seed % 1000003;
+    if (sd < 0) { sd = 0 - sd; }
+    g.rng = rngStream(sd, 0, 0);
+    mazeReset(edits: g);
+    backdropInit(edits: g);
+    g.mix = mixerNew(MIX_RATE, TICK_NS).unwrap();
+    soundsInit(edits: g);
+    let sk = AudioSink();
+    sinkStart(edits: sk, b.audio, b.ctx, MIX_RATE, TICK_NS);
+    g_sink = Some(sk);
+    g_game = Some(g);
+    return;
+}
+
+## The window's starting size and scale, for a platform whose canvas size comes only from WindowResized (Wayland).
+pub safe func hippoWindow(w: int, h: int, scale: int): void {
+    g_winW = w;
+    g_winH = h;
+    g_winScale = scale;
+    if (g_winScale < 1) { g_winScale = 1; }
+    return;
+}
+
+## One frame, as the backend's frame client: the frame's inputs, the game's ticks due by `now`, the picture stored
+## into the window's canvas of cw x ch device px through `b.surface` (cw or ch <= 0: the reported window size).
+pub safe func hippoFrame(reads fi: FrameInputs, now: int, b: Backend, cw: int, ch: int): Result[DamageSet, UiError] {
     var r: Result[DamageSet, UiError] = Err(UiError.Stale);
     match g_game {
-        Some(g) => { r = gameFrame(edits: g, fi, now); }
+        Some(g) => { r = gameFrame(edits: g, fi, now, b, cw, ch); }
         None => {}
     }
     return r;
 }
 
-safe func main() {
-    match winAcquire() {
-        Ok(s) => {
-            g_sys = Some(s);
-            match winOpen(s, WinConfig(width = GW * 3, height = GH * 3, title = "Hippos Gone Wild - a Loup game")) {
-                Ok(v) => {}
-                Err(e) => {
-                    println("could not open the window");
-                    exit(1);
-                }
-            }
-        }
-        Err(e) => {
-            println("no Win32 host (needs the ui, ui.desktop grant)");
-            exit(1);
-        }
-    }
-    unique let g = Game();
-    fontInit(edits: g.scr);
-    spritesInit(edits: g);
-    var nw: fn(): int = func(): int { return 0; };
-    match g_sys {
-        Some(s) => { nw = s.now; }
-        None => {}
-    }
-    g.rng = rngStream(nw() % 1000003, 0, 0);
-    mazeReset(edits: g);
-    backdropInit(edits: g);
-    g.mix = mixerNew(MIX_RATE, TICK_NS).unwrap();
-    soundsInit(edits: g);
-    let b = winBackend();
-    let sk = AudioSink();
-    sinkStart(edits: sk, b.audio, b.ctx, MIX_RATE, TICK_NS);
-    g_sink = Some(sk);
-    g_game = Some(g);
-    unique var lp = WinLoop();
-    lp.client = Some(FrameClient(frame = clientFrame, withUi = false));
-    # until the window is closed (the title bar, or Esc through winRequestClose)
-    let back = winRun(takes: lp, 2000000000, true, -1);
-    lp = back;
-    match winRunResult(lp) {
-        Ok(v) => {}
-        Err(e) => { println("the frame loop failed"); }
-    }
-    match g_sink {
-        Some(sk2) => { sinkStop(edits: sk2); }
-        None => {}
-    }
-    winClose();
+## Esc was pressed: the platform should close the window.
+pub safe func hippoQuitWanted(): bool {
+    var q = false;
     match g_game {
-        Some(gg) => { println("Hippos Gone Wild closed. High score " + gg.hi.to_string()); }
+        Some(g) => { q = g.quit; }
         None => {}
     }
+    return q;
+}
+
+## Stops the sound; call it after the frame loop returns.
+pub safe func hippoStop(): void {
+    match g_sink {
+        Some(sk) => { sinkStop(edits: sk); }
+        None => {}
+    }
+    return;
+}
+
+pub safe func hippoHigh(): int {
+    var h = 0;
+    match g_game {
+        Some(g) => { h = g.hi; }
+        None => {}
+    }
+    return h;
 }

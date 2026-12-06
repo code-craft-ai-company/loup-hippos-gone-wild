@@ -1,0 +1,60 @@
+@mode(host.native)
+
+# Hippos Gone Wild on macOS: the macOS backend's window (paced frame loop, keyboard, CoreAudio sound) driving the game
+# (hippos/game.loup) as its frame client. Esc quits, as the app menu's Quit does.
+# Built for host.native with the "ui", "ui.desktop" grant.
+
+from loup.ui.error import (UiError);
+from loup.ui.core.frame import (DamageSet);
+from loup.ui.backend.contract import (FrameInputs);
+from loup.ui.backend.common.frameclient import (FrameClient);
+from loup.ui.backend.macos.backend import (MacConfig, MacLoop, macAcquire, macOpen, macClose, macRun, macRunResult,
+    macPerformQuit, macBackend, macCanvas);
+from hippos.arcade import (GW, GH);
+from hippos.game import (hippoStart, hippoFrame, hippoQuitWanted, hippoStop, hippoHigh);
+
+## Esc quits once.
+var g_quitAsked: bool = false;
+
+safe func clientFrame(reads fi: FrameInputs, now: int): Result[DamageSet, UiError] {
+    let r = hippoFrame(fi, now, macBackend(), macCanvas(0), macCanvas(1));
+    if (hippoQuitWanted() and not g_quitAsked) {
+        g_quitAsked = true;
+        let quit = macPerformQuit();
+    }
+    return r;
+}
+
+safe func main() {
+    var seed = 1;
+    match macAcquire() {
+        Ok(s) => {
+            let nw = s.now;
+            seed = nw();
+            match macOpen(s, MacConfig(width = GW * 3, height = GH * 3, title = "Hippos Gone Wild - a Loup game")) {
+                Ok(v) => {}
+                Err(e) => {
+                    println("could not open the window");
+                    exit(1);
+                }
+            }
+        }
+        Err(e) => {
+            println("no macOS host (needs the ui, ui.desktop grant)");
+            exit(1);
+        }
+    }
+    hippoStart(seed, macBackend());
+    unique var lp = MacLoop();
+    lp.client = Some(FrameClient(frame = clientFrame, withUi = false));
+    # until the window is closed (the title bar, or Esc through the app menu's Quit)
+    let back = macRun(takes: lp, 2000000000, true, -1);
+    lp = back;
+    match macRunResult(lp) {
+        Ok(v) => {}
+        Err(e) => { println("the frame loop failed"); }
+    }
+    hippoStop();
+    macClose();
+    println("Hippos Gone Wild closed. High score " + hippoHigh().to_string());
+}
